@@ -12,3 +12,6 @@ env/
 page_*_original.png
 page_*_edited.png
 page_*_final.png
+*.egg-info/
+build/
+dist/

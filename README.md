@@ -1,171 +1,126 @@
-# PDF Overlay Editor
+# pdf-er
 
-This project provides a Python CLI and an optional Streamlit UI for legitimate PDF correction, annotation, redaction, and draft editing.
+`pdf-er` is a command-line tool for inspecting PDFs and editing their text. It is built to be driven by scripts and AI agents: every command is non-interactive, prints JSON, and uses clear exit codes.
 
-The tool:
+Edits always produce a **new PDF**; the input file is never modified. By default the old text under each edit is removed from the copy (not just covered) and the new text is drawn in its place, in any language or script, optionally matching the original font, size, color and position. An audit log is written next to every edited copy.
 
-- creates a new edited PDF copy (the original is never changed)
-- removes the text under each selected rectangle from the copy (`replace` mode, the default), or only covers it (`overlay` mode)
-- draws replacement text in any language or script: Latin, Armenian, Cyrillic, Greek, Arabic and Hebrew (right-to-left), Chinese/Japanese/Korean, and more
-- wraps multi-line text and shrinks the font automatically when the text does not fit
-- can add an optional `Edited copy` footer watermark
-- writes an audit JSON next to the edited PDF
-
-## Edit modes
-
-| Mode | What happens under the rectangle | Old text extractable? |
-| --- | --- | --- |
-| `replace` (default) | Text is permanently removed from the copy; images and vector graphics are kept | No |
-| `overlay` | Text is only covered by a filled box | **Yes**: it can still be copied, searched, or extracted |
-
-Use `replace` for redaction. Set the mode with `--mode` on the CLI, a `"mode"` field per edit in JSON, or the Mode selector in the UI.
-
-## Languages and fonts
-
-Text is laid out with MuPDF's HTML engine, which shapes complex scripts, handles right-to-left text, and falls back per character to bundled Noto/Droid fonts that contain the needed glyphs. No extra font installation is needed.
-
-Font options (CLI flag / JSON field / UI control):
-
-| Option | Values | What it does |
-| --- | --- | --- |
-| `--font` / `font` | `sans-serif` (default), `serif`, `monospace`, `auto` | Generic family, or `auto` (below) |
-| `--font-file` / `font_file` | path to `.ttf`, `.otf`, `.ttc` | Draw with this font; characters it lacks fall back to `font` |
-| `--bold`, `--italic` / `bold`, `italic` | flags / `true`/`false` | Weight and slant for generic fonts |
-
-**`auto`** reads the text under the rectangle and copies its font size, color, weight and slant, and places the new text on the same baseline and starting point (left alignment). For the typeface it tries, in order:
-
-1. the font embedded in the PDF, if it is a full font that has every character you typed (subset fonts usually are not);
-2. an installed font with the same name, searched in the system font folders plus any folders in the `PDF_ER_FONT_DIRS` environment variable (separated like `PATH`);
-3. the closest generic family (serif, sans-serif or monospace).
-
-In `auto` mode, `--font-size`, `--text-color`, `--bold` and `--italic` are ignored when text is found. The audit log records which font was used in `font_used`.
-
-Fonts added for new text are subset before saving, so only the glyphs used are embedded.
-
-## Backgrounds
-
-`bg_color` accepts a named color, `#RRGGBB`, or `none`. With `none` (replace mode only) no box is drawn: the old text is removed and whatever is behind it (colored backgrounds, lines, neighboring letters) stays visible. Use it with `--font auto` for the cleanest result.
-
-## Safety Notes
-
-- Use this only for legitimate corrections, annotations, redactions, and draft documents.
-- The original PDF is preserved unchanged.
-- `overlay` mode does not remove anything. Do not use it for redaction.
-- PyMuPDF 2.0 to 2.2 move the words that follow removed text. `requirements.txt` pins `PyMuPDF<2.0`, and the editor refuses to save if it detects text moving.
-- `auto` font matching makes edits look like the original text. Keep the audit log with the edited copy, and consider `--watermark` for anything you share.
-- The CLI refuses to write the output PDF over the input PDF.
-- The audit log records user-supplied `old_text` only if you provide it.
+If you are an AI agent, read [AGENTS.md](AGENTS.md).
 
 ## Install
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install .            # or: pip install -e ".[test]" for development
+pdf-er --help
 ```
 
-## CLI Usage
+`python -m pdf_er ...` works the same as `pdf-er ...`.
 
-Single-edit mode:
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `pdf-er info FILE` | Page count, metadata, each page's size and rotation |
+| `pdf-er text FILE [--pages 1,3-4]` | Text lines with rectangles, fonts, sizes and colors |
+| `pdf-er find FILE TEXT [--pages ...] [--max N]` | Every match with page, rectangle and style |
+| `pdf-er style FILE --page N --rect X0 Y0 X1 Y1` | Style of the text under a rectangle |
+| `pdf-er render FILE --page N [--out PNG] [--highlight X0 Y0 X1 Y1]...` | PNG of a page, with optional red outlines |
+| `pdf-er edit IN OUT ...` | Write an edited copy (see below) |
+
+Run `pdf-er COMMAND --help` for every option.
+
+### Editing
 
 ```bash
-python pdf_overlay_editor.py input.pdf output.pdf \
-  --page 1 \
-  --rect 420 310 500 325 \
-  --text "US$ 1,500.00" \
-  --font-size 9 \
-  --align right \
-  --bg-color white \
-  --text-color black \
-  --preview
+# Find text and replace it, matching the original font, size, color and baseline.
+pdf-er edit invoice.pdf out.pdf --replace "1,000.00" "1,500.00"
+
+# Several replacements, every occurrence, only on page 2.
+pdf-er edit in.pdf out.pdf --replace "Draft" "Final" --replace "v1" "v2" --all --page 2
+
+# Put text in an explicit rectangle.
+pdf-er edit in.pdf out.pdf --page 1 --rect 72 700 300 720 --text "Approved" --font serif --bold
+
+# Batch edits as JSON (inline, from a file, or from stdin with -).
+pdf-er edit in.pdf out.pdf --edits-file edits.json
+echo '[{"page_number": 1, "rect": [72, 60, 200, 80], "text": "Hi"}]' | pdf-er edit in.pdf out.pdf --edits-file -
+
+# Check first: report what would happen and render previews, but write no PDF.
+pdf-er edit in.pdf out.pdf --replace "Ann" "Anna" --dry-run --preview-dir previews/
 ```
 
-Repeatable grouped edits:
+Edit objects (JSON) take `page_number`, `rect` `[x0, y0, x1, y1]` and `text`, plus optional `font_size`, `font`, `font_file`, `bold`, `italic`, `align`, `text_color`, `bg_color`, `mode` and `old_text`. Command-line style flags act as defaults for every edit.
 
-```bash
-python pdf_overlay_editor.py input.pdf output.pdf \
-  --edit 1 420 310 500 325 "US$ 1,500.00" 9 right white black \
-  --edit 2 100 120 240 145 "Reviewed draft" 11 left yellow blue \
-  --watermark "Edited copy" \
-  --preview
-```
+Other `edit` options: `--watermark [TEXT]` adds a footer to edited pages, `--force` overwrites an existing output (never the input), and `--no-audit` skips the audit file.
 
-Preview without exporting:
+`--replace` fails with exit code 3 if the text is not found, and with exit code 2 if it occurs more than once and `--all` is not given. When the new text is longer, it runs into the free space to its right; it is shrunk only when it would otherwise overlap the next word (the output reports `text_scale`).
 
-```bash
-python pdf_overlay_editor.py input.pdf output.pdf \
-  --page 1 \
-  --rect 420 310 500 325 \
-  --text "US$ 1,500.00" \
-  --preview-only
-```
+### Output and exit codes
 
-JSON-driven batch edits:
+Success prints `{"ok": true, ...}` to stdout. Failure prints `{"ok": false, "error": {"type": ..., "message": ...}}` to stderr.
 
-```bash
-python pdf_overlay_editor.py input.pdf output.pdf \
-  --edits-file edits.json \
-  --watermark \
-  --preview
-```
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Unexpected error (damaged PDF, bug) |
+| 2 | Invalid arguments or input: bad page, rectangle, color, font, path, JSON, ambiguous `--replace`, output exists |
+| 3 | Nothing found: `find`, `style` or `--replace` matched no text |
 
-Example `edits.json`:
+### Coordinates
 
-```json
-[
-  {
-    "page_number": 1,
-    "rect": [420, 310, 500, 325],
-    "text": "US$ 1,500.00",
-    "font_size": 9,
-    "align": "right",
-    "bg_color": "white",
-    "text_color": "black",
-    "old_text": "US$ 1,000.00",
-    "mode": "replace",
-    "font": "auto"
-  }
-]
-```
+PDF points (1/72 inch), origin at the **top-left corner of the page as displayed**, rectangles as `[x0, y0, x1, y1]`. Rotated and cropped pages are handled: coordinates always match what `render` shows. Rectangles from `find` and `text` can be passed straight to an edit.
 
-### CLI Outputs
+## Modes
 
-- Edited PDF: `output.pdf`
-- Audit log: `output.audit.json`
-- Preview PNGs when `--preview` is enabled:
-  - `page_<n>_original.png`
-  - `page_<n>_edited.png`
-  - `page_<n>_final.png`
+| Mode | What happens under the rectangle | Old text extractable? |
+| --- | --- | --- |
+| `replace` (default) | Text is permanently removed from the copy; images and vector graphics are kept | No |
+| `overlay` | Text is only covered by a filled box | **Yes**: it can still be copied, searched, or extracted |
 
-## Streamlit UI
+Use `replace` for redaction.
 
-Run:
+## Languages and fonts
 
-```bash
-streamlit run streamlit_app.py
-```
+Text is laid out with MuPDF's HTML engine, which shapes complex scripts, handles right-to-left text, and falls back per character to bundled fonts that contain the needed glyphs (Armenian, Arabic, Hebrew, Cyrillic, Greek, CJK and more). No extra font installation is needed.
 
-Features:
+| Option | Values | What it does |
+| --- | --- | --- |
+| `--font` / `font` | `sans-serif`, `serif`, `monospace`, `auto` | Generic family, or `auto` (below). Default: `auto` for `--replace`, `sans-serif` otherwise |
+| `--font-file` / `font_file` | path to `.ttf`, `.otf`, `.ttc` | Draw with this font; characters it lacks fall back to `font` |
+| `--bold`, `--italic` / `bold`, `italic` | flags / `true`/`false` | Weight and slant for generic fonts |
 
-- upload a PDF
-- choose a page and inspect a PNG preview
-- manually enter page coordinates and styling
-- optionally auto-locate a rectangle from the old visible text on the selected page
-- add multiple pending edits
-- test render previews before export
-- export an edited PDF copy
-- inspect the audit log before download
+**`auto`** reads the text under the rectangle and copies its size, color, weight and slant, and places the new text on the same baseline and starting point. For the typeface it tries, in order:
 
-## Coordinate Notes
+1. the font embedded in the PDF, if it is a full font that has every character needed (subset fonts usually are not);
+2. an installed font with the same name, from the system font folders plus any folders in the `PDF_ER_FONT_DIRS` environment variable (separated like `PATH`);
+3. a built-in metric-compatible font for the standard PDF fonts (Times, Helvetica, Courier, and Arial and Times New Roman);
+4. the closest generic family.
 
-- Coordinates use the PDF page coordinate system in points.
-- The origin is the top-left corner of the page in PyMuPDF.
-- Rectangle format is `x1 y1 x2 y2`.
+The output and audit log record which font was used in `font_used`. Fonts added for new text are subset before saving.
+
+## Backgrounds
+
+`bg_color` accepts a named color, `#RRGGBB`, or `none`. With `none` (replace mode only) no box is drawn: the old text is removed and whatever is behind it stays visible. This is the default for `--replace`.
+
+## Python API
+
+Everything the CLI does is available from `pdf_er.core`: `describe_document`, `extract_page_text`, `search_text`, `text_style_at`, `render_pdf_page`, `edit_pdf`, `dry_run_edits` and `OverlayEdit`.
+
+## Safety notes
+
+- Use this only for legitimate corrections, annotations, redactions, translations and drafts.
+- The original PDF is never changed, and the output can never be the input file.
+- `overlay` mode does not remove anything. Do not use it for redaction.
+- `auto` font matching makes edits look like the original text. Keep the audit log with the edited copy, and use `--watermark` for anything you share.
+- PyMuPDF 2.0 to 2.2 move the words that follow removed text, so the dependency is pinned to `PyMuPDF<2.0`, and `pdf-er` refuses to save if it detects text moving.
 
 ## Tests
 
-Run:
-
 ```bash
+pip install -e ".[test]"
 pytest
+ruff check .
 ```
+
+GitHub Actions runs both on every push to `main` and on every pull request.

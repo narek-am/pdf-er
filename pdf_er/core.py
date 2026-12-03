@@ -1,4 +1,4 @@
-"""Core utilities for safe visual PDF overlay edits.
+"""Core library for pdf-er: inspect PDFs and make visual text edits.
 
 Edits are applied to a new PDF copy, never to the original file. In "replace"
 mode (the default) the text under each rectangle is removed from the copy before
@@ -145,6 +145,8 @@ class AuditEntry:
     mode: EditMode
     font_used: str
     timestamp: str
+    # Below 1.0 when the text was shrunk to fit the rectangle.
+    text_scale: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe representation."""
@@ -184,6 +186,8 @@ class ResolvedStyle:
     text_rect: pymupdf.Rect | None = None
     # Baseline (y) the first line of text should sit on, when matching original text.
     target_baseline: float | None = None
+    # Set after drawing: how much the text was shrunk to fit (1.0 = not at all).
+    scale: float = 1.0
 
 
 @dataclass(slots=True)
@@ -216,15 +220,21 @@ def validate_pdf_path(pdf_path: str | Path, *, must_exist: bool = True) -> Path:
     return path
 
 
-def validate_output_path(input_path: str | Path, output_path: str | Path) -> Path:
-    """Validate that the output is a distinct new PDF path."""
+def validate_output_path(
+    input_path: str | Path, output_path: str | Path, *, overwrite: bool = False
+) -> Path:
+    """Validate that the output is a PDF path distinct from the input.
+
+    An existing output file is an error unless ``overwrite`` is true. The input
+    file can never be overwritten.
+    """
 
     input_pdf = validate_pdf_path(input_path, must_exist=True)
     output_pdf = validate_pdf_path(output_path, must_exist=False)
 
     if input_pdf == output_pdf:
         raise ValueError("Output PDF must be a new file. Refusing to overwrite the input PDF.")
-    if output_pdf.exists():
+    if output_pdf.exists() and not overwrite:
         raise FileExistsError(f"Output PDF already exists: {output_pdf}")
     if not output_pdf.parent.exists():
         raise FileNotFoundError(f"Output directory does not exist: {output_pdf.parent}")
@@ -312,8 +322,36 @@ def _validate_edit_fields(edit: OverlayEdit) -> None:
         )
 
 
+def to_page_space(page: pymupdf.Page, rect: pymupdf.Rect | Sequence[float]) -> pymupdf.Rect:
+    """Convert a rectangle from visible coordinates to the page's own coordinates.
+
+    Edit rectangles use the page as it is displayed (and rendered in previews):
+    origin at the top-left corner, after the page's /Rotate is applied. PDF
+    content, annotations and redactions live in unrotated page space.
+    """
+
+    result = pymupdf.Rect(rect)
+    if page.rotation:
+        result = result * page.derotation_matrix
+        result.normalize()
+    return result
+
+
+def to_visible_space(page: pymupdf.Page, rect: pymupdf.Rect | Sequence[float]) -> pymupdf.Rect:
+    """Inverse of :func:`to_page_space`."""
+
+    result = pymupdf.Rect(rect)
+    if page.rotation:
+        result = result * page.rotation_matrix
+        result.normalize()
+    return result
+
+
 def _validate_edit_for_page(page: pymupdf.Page, edit: OverlayEdit) -> pymupdf.Rect:
-    """Validate an edit against a specific PDF page and return a normalized rect."""
+    """Validate an edit against a page and return its rect in page space.
+
+    ``edit.rect`` is in visible coordinates (see :func:`to_page_space`).
+    """
 
     _validate_edit_fields(edit)
 
@@ -329,7 +367,7 @@ def _validate_edit_for_page(page: pymupdf.Page, edit: OverlayEdit) -> pymupdf.Re
             f"Rectangle {tuple(edit.rect)} is outside page {edit.page_number} bounds "
             f"{(page_rect.x0, page_rect.y0, page_rect.x1, page_rect.y1)}."
         )
-    return rect
+    return to_page_space(page, rect)
 
 
 def validate_edit_for_document(pdf_path: str | Path, edit: OverlayEdit) -> None:
@@ -384,15 +422,166 @@ def find_visible_text_rects(
                 f"{document.page_count} pages."
             )
         page = document.load_page(page_number - 1)
-        matches = page.search_for(text)
+        # Report matches in visible coordinates, like edit rectangles.
+        matches = [to_visible_space(page, match) for match in page.search_for(text)]
 
     return [(match.x0, match.y0, match.x1, match.y1) for match in matches[:max_results]]
 
 
+def _rect_list(rect: pymupdf.Rect) -> list[float]:
+    return [round(rect.x0, 2), round(rect.y0, 2), round(rect.x1, 2), round(rect.y1, 2)]
+
+
+def _check_page_number(document: pymupdf.Document, page_number: int) -> None:
+    if page_number < 1 or page_number > document.page_count:
+        raise ValueError(
+            f"Page {page_number} is out of range for a document with "
+            f"{document.page_count} pages."
+        )
+
+
+def describe_document(pdf_path: str | Path) -> dict[str, Any]:
+    """Page count, metadata and per-page size/rotation, as JSON-ready data."""
+
+    pdf_file = validate_pdf_path(pdf_path, must_exist=True)
+    with pymupdf.open(str(pdf_file)) as document:
+        metadata = {key: value for key, value in (document.metadata or {}).items() if value}
+        pages = [
+            {
+                "page": page.number + 1,
+                "width": round(page.rect.width, 2),
+                "height": round(page.rect.height, 2),
+                "rotation": page.rotation,
+                "has_text": bool(page.get_text("text").strip()),
+                "image_count": len(page.get_images()),
+            }
+            for page in document
+        ]
+        return {
+            "file": str(pdf_file),
+            "page_count": document.page_count,
+            "encrypted": document.is_encrypted,
+            "metadata": metadata,
+            "pages": pages,
+        }
+
+
+def _span_record(page: pymupdf.Page, span: Mapping[str, Any]) -> dict[str, Any]:
+    flags = int(span["flags"])
+    name = _strip_subset_prefix(span["font"])
+    return {
+        "text": span["text"],
+        "rect": _rect_list(to_visible_space(page, span["bbox"])),
+        "font": name,
+        "size": round(float(span["size"]), 2),
+        "color": _color_int_to_hex(int(span["color"])),
+        "bold": bool(flags & 16) or "bold" in name.lower(),
+        "italic": bool(flags & 2) or any(k in name.lower() for k in ("italic", "oblique")),
+    }
+
+
+def extract_page_text(pdf_path: str | Path, page_number: int) -> dict[str, Any]:
+    """Text lines on a page with their positions and styles (visible coordinates)."""
+
+    pdf_file = validate_pdf_path(pdf_path, must_exist=True)
+    with pymupdf.open(str(pdf_file)) as document:
+        _check_page_number(document, page_number)
+        page = document.load_page(page_number - 1)
+        lines = []
+        for block in page.get_text("dict", sort=True)["blocks"]:
+            for line in block.get("lines", []):
+                spans = [_span_record(page, span) for span in line["spans"] if span["text"].strip()]
+                if not spans:
+                    continue
+                lines.append(
+                    {
+                        "text": "".join(span["text"] for span in line["spans"]).strip(),
+                        "rect": _rect_list(to_visible_space(page, line["bbox"])),
+                        "spans": spans,
+                    }
+                )
+        return {
+            "page": page_number,
+            "width": round(page.rect.width, 2),
+            "height": round(page.rect.height, 2),
+            "rotation": page.rotation,
+            "lines": lines,
+        }
+
+
+def _style_record(style: TextStyle | None) -> dict[str, Any] | None:
+    if style is None:
+        return None
+    return {
+        "font": style.font_name,
+        "size": style.font_size,
+        "color": style.color,
+        "bold": style.bold,
+        "italic": style.italic,
+        "generic_family": style.generic_family,
+    }
+
+
+def search_text(
+    pdf_path: str | Path,
+    text: str,
+    *,
+    pages: Sequence[int] | None = None,
+    max_results: int | None = None,
+) -> list[dict[str, Any]]:
+    """Find text and return each match's page, rectangle and style.
+
+    Rectangles are in visible coordinates and can be passed straight to an edit.
+    """
+
+    if not text.strip():
+        raise ValueError("Search text must not be empty.")
+
+    pdf_file = validate_pdf_path(pdf_path, must_exist=True)
+    results: list[dict[str, Any]] = []
+    with pymupdf.open(str(pdf_file)) as document:
+        page_numbers = list(pages) if pages else range(1, document.page_count + 1)
+        for page_number in page_numbers:
+            _check_page_number(document, page_number)
+            page = document.load_page(page_number - 1)
+            for match in page.search_for(text):
+                results.append(
+                    {
+                        "page": page_number,
+                        "rect": _rect_list(to_visible_space(page, match)),
+                        "style": _style_record(get_text_style(page, match)),
+                    }
+                )
+                if max_results is not None and len(results) >= max_results:
+                    return results
+    return results
+
+
+def text_style_at(
+    pdf_path: str | Path, page_number: int, rect: Sequence[float]
+) -> dict[str, Any] | None:
+    """Style of the text under a visible-coordinate rectangle, or None."""
+
+    pdf_file = validate_pdf_path(pdf_path, must_exist=True)
+    with pymupdf.open(str(pdf_file)) as document:
+        _check_page_number(document, page_number)
+        page = document.load_page(page_number - 1)
+        return _style_record(get_text_style(page, to_page_space(page, rect)))
+
+
 def render_pdf_page(
-    pdf_path: str | Path, page_number: int, output_image_path: str | Path, zoom: float = 2.0
+    pdf_path: str | Path,
+    page_number: int,
+    output_image_path: str | Path,
+    zoom: float = 2.0,
+    *,
+    highlights: Sequence[Sequence[float]] = (),
 ) -> Path:
-    """Render a 1-based PDF page number to a PNG preview image."""
+    """Render a 1-based PDF page number to a PNG preview image.
+
+    ``highlights`` are visible-coordinate rectangles outlined in red, which
+    helps check a rectangle before editing. The PDF file is not changed.
+    """
 
     if zoom <= 0:
         raise ValueError("Zoom must be greater than zero.")
@@ -408,6 +597,9 @@ def render_pdf_page(
                 f"{document.page_count} pages."
             )
         page = document.load_page(page_number - 1)
+        for highlight in highlights:
+            # Drawn on the in-memory copy only; the document is never saved.
+            page.draw_rect(to_page_space(page, highlight), color=(1, 0, 0), width=1.5)
         matrix = pymupdf.Matrix(zoom, zoom)
         pixmap = page.get_pixmap(matrix=matrix, alpha=False)
         pixmap.save(str(image_path))
@@ -504,6 +696,10 @@ def get_text_style(page: pymupdf.Page, rect: pymupdf.Rect | Sequence[float]) -> 
             xref, name = font_xref, full_name
             break
 
+    # Positions are reported in visible coordinates, like edit rectangles.
+    visible_origin = pymupdf.Point(span["origin"])
+    if page.rotation:
+        visible_origin = visible_origin * page.rotation_matrix
     return TextStyle(
         font_name=name,
         font_size=round(float(span["size"]), 2),
@@ -512,8 +708,8 @@ def get_text_style(page: pymupdf.Page, rect: pymupdf.Rect | Sequence[float]) -> 
         italic=bool(flags & 2) or any(k in name.lower() for k in ("italic", "oblique")),
         generic_family=_generic_family_for(name, flags),
         font_xref=xref,
-        baseline_y=float(span["origin"][1]),
-        text_x=float(span["origin"][0]),
+        baseline_y=visible_origin.y,
+        text_x=visible_origin.x,
         ascender=float(span.get("ascender", 1.0)),
         descender=float(span.get("descender", -0.25)),
     )
@@ -622,6 +818,33 @@ def find_installed_font(
     return _font_index(dirs).get(normalize_font_name(font_name))
 
 
+# MuPDF ships metric-compatible versions of the 14 standard PDF fonts. Arial and
+# Times New Roman have the same widths as Helvetica and Times.
+_BUILTIN_FAMILIES = {
+    "times": "ti", "timesnewroman": "ti",
+    "helvetica": "he", "arial": "he",
+    "courier": "co", "couriernew": "co",
+}
+_BUILTIN_STYLES = {"": {"ti": "tiro", "he": "helv", "co": "cour"}, "bold": "bo", "italic": "it",
+                   "bolditalic": "bi"}
+
+
+def builtin_font_for(font_name: str) -> str | None:
+    """MuPDF built-in font code (e.g. "tibo") matching a standard PDF font name."""
+
+    key = normalize_font_name(font_name)
+    for suffix in ("bolditalic", "bold", "italic", ""):
+        if suffix and not key.endswith(suffix):
+            continue
+        family = _BUILTIN_FAMILIES.get(key[: len(key) - len(suffix)] if suffix else key)
+        if family is None:
+            continue
+        if suffix == "":
+            return _BUILTIN_STYLES[""][family]  # type: ignore[index]
+        return family + _BUILTIN_STYLES[suffix]  # type: ignore[operator]
+    return None
+
+
 def resolve_style(page: pymupdf.Page, rect: pymupdf.Rect, edit: OverlayEdit) -> ResolvedStyle:
     """Work out the font and style to draw an edit with.
 
@@ -645,6 +868,7 @@ def resolve_style(page: pymupdf.Page, rect: pymupdf.Rect, edit: OverlayEdit) -> 
             family = style.generic_family
             embedded = _embedded_font_face(page.parent, style.font_xref, edit.text)
             installed = None if embedded else find_installed_font(style.font_name)
+            builtin = None if embedded or installed else builtin_font_for(style.font_name)
             if embedded is not None:
                 faces.append(("matched", embedded[0], embedded[1]))
                 description = f"embedded:{style.font_name}"
@@ -652,6 +876,10 @@ def resolve_style(page: pymupdf.Page, rect: pymupdf.Rect, edit: OverlayEdit) -> 
                 file_name = f"matched{installed.suffix.lower()}"
                 faces.append(("matched", installed.read_bytes(), file_name))
                 description = f"installed:{installed.name} (for {style.font_name})"
+            elif builtin is not None:
+                builtin_font = pymupdf.Font(builtin)
+                faces.append(("matched", builtin_font.buffer, "matched.cff"))
+                description = f"builtin:{builtin_font.name} (for {style.font_name})"
             else:
                 description = f"{family} (closest to {style.font_name})"
             if faces:
@@ -693,6 +921,8 @@ def _baseline_text_rect(
 
     if style is None or style.baseline_y is None:
         return None
+    # Work in visible coordinates, where the text runs left to right.
+    rect = to_visible_space(page, rect)
     glyph_height = (style.ascender - style.descender) * font_size
     half_leading = (LINE_HEIGHT * font_size - glyph_height) / 2
     top = style.baseline_y - style.ascender * font_size - half_leading
@@ -704,8 +934,26 @@ def _baseline_text_rect(
     if align == "left" and style.text_x is not None and rect.x0 <= style.text_x < rect.x1:
         # Start where the old text started, even if the rectangle has padding.
         left = style.text_x
-    box = pymupdf.Rect(left - inset, top, rect.x1 + inset, bottom) & page.rect
-    return box if not box.is_empty else None
+    right = rect.x1
+    if align == "left":
+        # Let longer text run on into the free space to the right instead of
+        # shrinking, up to the next word on the line or the page margin.
+        right = max(rect.x1, _free_space_right(page, rect))
+    box = pymupdf.Rect(left - inset, top, right + inset, bottom) & page.rect
+    return None if box.is_empty else to_page_space(page, box)
+
+
+def _free_space_right(page: pymupdf.Page, visible_rect: pymupdf.Rect, gap: float = 3.0) -> float:
+    """Visible x where the next text to the right of ``visible_rect`` starts."""
+
+    limit = page.rect.x1 - 36.0  # keep a page margin
+    for word in page.get_text("words"):
+        box = to_visible_space(page, word[:4])
+        vertical_overlap = min(box.y1, visible_rect.y1) - max(box.y0, visible_rect.y0)
+        same_line = vertical_overlap > 0.5 * min(box.height, visible_rect.height)
+        if same_line and box.x0 >= visible_rect.x1 - 0.5:
+            limit = min(limit, box.x0 - gap)
+    return limit
 
 
 def _insert_text(
@@ -716,8 +964,10 @@ def _insert_text(
     style: ResolvedStyle,
     align: Alignment,
     min_font_size: float = MIN_FONT_SIZE,
-) -> None:
+) -> float:
     """Draw Unicode text into a rectangle, shrinking it if needed to fit.
+
+    Returns the scale applied to the text (1.0 when it fit as is).
 
     Uses MuPDF's HTML layout, which shapes complex scripts (Arabic, Indic, ...),
     handles bidirectional text, wraps lines, and falls back per character to
@@ -751,39 +1001,139 @@ def _insert_text(
     if style.target_baseline is not None:
         # The fallback font's metrics decide where the baseline lands, so lay
         # the text out on a scratch page first and shift the box to match.
+        # Baselines are compared in visible coordinates so rotated pages work too.
+        unrotated = to_page_space(page, page.rect)
         with pymupdf.open() as scratch:
-            scratch_page = scratch.new_page(width=page.rect.width, height=page.rect.height)
-            scratch_page.insert_htmlbox(
-                rect, content, css=css, archive=archive, scale_low=scale_low
+            scratch_page = scratch.new_page(width=unrotated.width, height=unrotated.height)
+            scratch_page.set_rotation(page.rotation)
+            _insert_htmlbox_upright(
+                scratch_page, rect, content, css=css, archive=archive, scale_low=scale_low
             )
             first_baseline = _first_baseline(scratch_page)
         if first_baseline is not None:
             shift = style.target_baseline - first_baseline
-            shifted = pymupdf.Rect(rect.x0, rect.y0 + shift, rect.x1, rect.y1 + shift)
+            visible = to_visible_space(page, rect)
+            shifted = pymupdf.Rect(visible.x0, visible.y0 + shift, visible.x1, visible.y1 + shift)
             if page.rect.contains(shifted):
-                rect = shifted
+                rect = to_page_space(page, shifted)
 
-    spare_height, _scale = page.insert_htmlbox(
-        rect,
-        content,
-        css=css,
-        archive=archive,
-        scale_low=scale_low,
-        overlay=True,
+    fonts_before = {font[0] for font in page.get_fonts()}
+    spare_height, scale = _insert_htmlbox_upright(
+        page, rect, content, css=css, archive=archive, scale_low=scale_low
     )
+    for font in page.get_fonts():
+        if font[0] not in fonts_before:
+            _prefer_text_code_points(page.parent, font[0], text)
     if spare_height < 0:
         raise ValueError(
             "Replacement text does not fit inside the selected area, even after "
             "automatic font reduction. Use a larger rectangle or shorter replacement text."
         )
+    return float(scale)
+
+
+_BFCHAR_LINE = re.compile(r"<([0-9a-fA-F]{4})>\s*<([0-9a-fA-F]{4,8})>")
+
+
+def _utf16_hex(code_point: int) -> str:
+    return "".join(f"{unit:04x}" for unit in _utf16_units(code_point))
+
+
+def _utf16_units(code_point: int) -> list[int]:
+    if code_point < 0x10000:
+        return [code_point]
+    code_point -= 0x10000
+    return [0xD800 + (code_point >> 10), 0xDC00 + (code_point & 0x3FF)]
+
+
+def _prefer_text_code_points(document: pymupdf.Document, font_xref: int, text: str) -> None:
+    """Make copied/extracted text match what was typed.
+
+    Many fonts draw several characters with one glyph (Times New Roman uses
+    the same glyph for "-" and soft hyphen, and for space and no-break space).
+    MuPDF's ToUnicode map then picks one of them, so "Anna-Maria" could
+    extract as "Anna\u00adMaria". Point each glyph used by ``text`` back to
+    the character that was actually typed.
+    """
+
+    try:
+        to_unicode = document.xref_get_key(font_xref, "ToUnicode")
+        if to_unicode[0] != "xref":
+            return
+        unicode_xref = int(to_unicode[1].split()[0])
+        _name, _ext, _type, buffer = document.extract_font(font_xref)
+        if not buffer:
+            return
+        font = pymupdf.Font(fontbuffer=buffer)
+    except Exception:  # noqa: BLE001 - leave fonts we cannot inspect alone
+        return
+
+    preferred: dict[int, int] = {}
+    for char in set(text):
+        glyph = font.has_glyph(ord(char))
+        if glyph:
+            preferred[glyph] = ord(char)
+    if not preferred:
+        return
+
+    changed = False
+
+    def fix(match: re.Match[str]) -> str:
+        nonlocal changed
+        glyph = int(match.group(1), 16)
+        wanted = preferred.get(glyph)
+        if wanted is None:
+            return match.group(0)
+        replacement = f"<{match.group(1)}> <{_utf16_hex(wanted)}>"
+        if replacement.lower() != match.group(0).lower():
+            changed = True
+            return replacement
+        return match.group(0)
+
+    stream = document.xref_stream(unicode_xref).decode("latin-1")
+    # Only rewrite single-glyph entries (bfchar); bfrange lines look similar.
+    updated = re.sub(
+        r"beginbfchar(.*?)endbfchar",
+        lambda block: "beginbfchar" + _BFCHAR_LINE.sub(fix, block.group(1)) + "endbfchar",
+        stream,
+        flags=re.DOTALL,
+    )
+    if changed:
+        document.update_stream(unicode_xref, updated.encode("latin-1"))
+
+
+def _insert_htmlbox_upright(
+    page: pymupdf.Page, rect: pymupdf.Rect, content: str, **kwargs: Any
+) -> tuple[float, float]:
+    """insert_htmlbox that reads upright on rotated pages.
+
+    The text is rotated by the page's /Rotate so it displays upright. PyMuPDF
+    misplaces rotated HTML boxes on pages that are both rotated and cropped,
+    so /Rotate is cleared during the insert (page space does not depend on it)
+    and restored afterwards.
+    """
+
+    rotation = page.rotation
+    if rotation:
+        page.set_rotation(0)
+    try:
+        return page.insert_htmlbox(rect, content, rotate=rotation, overlay=True, **kwargs)
+    finally:
+        if rotation:
+            page.set_rotation(rotation)
 
 
 def _first_baseline(page: pymupdf.Page) -> float | None:
+    """Visible y of the first character's baseline on ``page``."""
+
     for block in page.get_text("rawdict")["blocks"]:
         for line in block.get("lines", []):
             for span in line["spans"]:
                 if span["chars"]:
-                    return float(span["chars"][0]["origin"][1])
+                    origin = pymupdf.Point(span["chars"][0]["origin"])
+                    if page.rotation:
+                        origin = origin * page.rotation_matrix
+                    return float(origin.y)
     return None
 
 
@@ -847,7 +1197,9 @@ def apply_overlay_edit(
         # it (colored backgrounds, lines, neighboring glyphs) stays visible.
         page.draw_rect(rect, color=fill_color, fill=fill_color, width=0, overlay=True)
 
-    _insert_text(page, style.text_rect or rect, edit.text, style=style, align=edit.align)
+    style.scale = _insert_text(
+        page, style.text_rect or rect, edit.text, style=style, align=edit.align
+    )
     return style
 
 
@@ -855,11 +1207,14 @@ def _apply_watermark(page: pymupdf.Page, watermark_text: str) -> None:
     """Add a subtle footer to indicate the document is an edited copy."""
 
     footer_height = 24
-    footer_rect = pymupdf.Rect(
-        page.rect.x0 + 24,
-        page.rect.y1 - footer_height - 12,
-        page.rect.x1 - 24,
-        page.rect.y1 - 12,
+    footer_rect = to_page_space(
+        page,
+        pymupdf.Rect(
+            page.rect.x0 + 24,
+            page.rect.y1 - footer_height - 12,
+            page.rect.x1 - 24,
+            page.rect.y1 - 12,
+        ),
     )
     style = ResolvedStyle(
         css_family=DEFAULT_FONT_FAMILY,
@@ -897,6 +1252,7 @@ def _build_audit_entries(
             mode=edit.mode,
             font_used=style.description if style else edit.font,
             timestamp=entry_time,
+            text_scale=round(style.scale, 3) if style else 1.0,
         )
         for edit, style in zip(edits, resolved)
     ]
@@ -935,6 +1291,8 @@ def edit_pdf(
     output_path: str | Path,
     edits: Sequence[OverlayEdit],
     watermark_text: str | None = None,
+    *,
+    overwrite: bool = False,
 ) -> list[AuditEntry]:
     """Apply edits to a PDF and save a new edited copy."""
 
@@ -942,7 +1300,7 @@ def edit_pdf(
         raise ValueError("At least one edit is required.")
 
     input_pdf = validate_pdf_path(input_path, must_exist=True)
-    output_pdf = validate_output_path(input_pdf, output_path)
+    output_pdf = validate_output_path(input_pdf, output_path, overwrite=overwrite)
 
     with pymupdf.open(str(input_pdf)) as document:
         styles = _apply_edits_to_document(document, edits, watermark_text=watermark_text)
@@ -952,7 +1310,9 @@ def edit_pdf(
             document.subset_fonts()
         except Exception:  # noqa: BLE001 - a bigger file is better than no file
             pass
-        document.save(str(output_pdf), garbage=4, deflate=True)
+        # Write to memory first so a failure never leaves a half-written file.
+        data = document.tobytes(garbage=4, deflate=True)
+    output_pdf.write_bytes(data)
 
     return _build_audit_entries(input_pdf, output_pdf, edits, styles)
 
@@ -989,6 +1349,42 @@ def save_audit_log(
         json.dump(payload, handle, indent=2)
 
     return audit_path
+
+
+def dry_run_edits(
+    input_path: str | Path,
+    edits: Sequence[OverlayEdit],
+    watermark_text: str | None = None,
+    *,
+    preview_dir: str | Path | None = None,
+    zoom: float = 2.0,
+) -> tuple[list[AuditEntry], list[PagePreviewSet]]:
+    """Apply edits in memory only: return what would be written, and previews.
+
+    Nothing is saved except preview PNGs, and only when ``preview_dir`` is given.
+    """
+
+    if not edits:
+        raise ValueError("At least one edit is required.")
+
+    input_pdf = validate_pdf_path(input_path, must_exist=True)
+    with pymupdf.open(str(input_pdf)) as document:
+        styles = _apply_edits_to_document(document, edits, watermark_text=watermark_text)
+        audit = _build_audit_entries(input_pdf, Path("(dry run)"), edits, styles)
+
+        previews: list[PagePreviewSet] = []
+        if preview_dir is not None:
+            preview_root = Path(preview_dir).expanduser().resolve()
+            preview_root.mkdir(parents=True, exist_ok=True)
+            for page_number in sorted({edit.page_number for edit in edits}):
+                original_preview = preview_root / f"page_{page_number}_original.png"
+                edited_preview = preview_root / f"page_{page_number}_edited.png"
+                render_pdf_page(input_pdf, page_number, original_preview, zoom=zoom)
+                page = document.load_page(page_number - 1)
+                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+                pixmap.save(str(edited_preview))
+                previews.append(PagePreviewSet(page_number, original_preview, edited_preview))
+    return audit, previews
 
 
 def render_preview_with_edits(

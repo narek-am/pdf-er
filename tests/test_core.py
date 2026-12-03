@@ -7,16 +7,19 @@ from pathlib import Path
 import pymupdf
 import pytest
 
-import pdf_overlay_core
-from pdf_overlay_core import (
+import pdf_er.core as pdf_overlay_core
+from pdf_er.core import (
     OverlayEdit,
+    builtin_font_for,
+    edit_pdf,
     find_installed_font,
+    find_visible_text_rects,
     get_text_style,
     normalize_font_name,
-    edit_pdf,
-    find_visible_text_rects,
     render_preview_with_edits,
     save_audit_log,
+    to_page_space,
+    to_visible_space,
 )
 
 
@@ -476,3 +479,126 @@ def test_font_fields_from_mapping() -> None:
     assert (edit.font, edit.bold, edit.italic, edit.font_file) == ("auto", True, False, None)
     edit = OverlayEdit.from_mapping({**payload, "font": "Serif", "italic": "true"})
     assert (edit.font, edit.italic) == ("serif", True)
+
+
+# --- rotated and cropped pages ----------------------------------------------
+
+
+def _create_rotated_pdf(
+    pdf_path: Path, rotation: int, *, cropped: bool, width: float = 600, height: float = 600
+) -> None:
+    """A page with /Rotate whose text reads upright when displayed."""
+
+    document = pymupdf.open()
+    page = document.new_page(width=width, height=height)
+    if cropped:
+        page.set_cropbox(pymupdf.Rect(50, 50, 550, 500))
+    page.set_rotation(rotation)
+    # Build the content in unrotated space, rotated so it displays upright.
+    target = to_page_space(page, pymupdf.Rect(40, 30, 300, 50))
+    page.set_rotation(0)
+    page.insert_htmlbox(
+        target, "Total: 1,000.00 AMD", css="* {font-family: serif; font-size: 12px}",
+        rotate=rotation,
+    )
+    page.set_rotation(rotation)
+    document.save(str(pdf_path))
+    document.close()
+
+
+def _visible_char_origin(pdf_path: Path, char: str) -> tuple[float, float]:
+    with pymupdf.open(str(pdf_path)) as document:
+        page = document[0]
+        for block in page.get_text("rawdict")["blocks"]:
+            for line in block.get("lines", []):
+                for span in line["spans"]:
+                    for item in span["chars"]:
+                        if item["c"] == char:
+                            point = pymupdf.Point(item["origin"]) * page.rotation_matrix
+                            return (point.x, point.y)
+    raise AssertionError(f"{char!r} not found")
+
+
+@pytest.mark.parametrize("cropped", [False, True])
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_rotated_and_cropped_pages(tmp_path: Path, rotation: int, cropped: bool) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    _create_rotated_pdf(input_pdf, rotation, cropped=cropped)
+
+    # Matches come back in visible coordinates: near where the text was placed.
+    matches = find_visible_text_rects(input_pdf, 1, "1,000.00")
+    assert len(matches) == 1
+    x0, y0, x1, y1 = matches[0]
+    assert 40 < x0 < x1 < 300 and 20 < y0 < y1 < 55
+
+    edit = OverlayEdit(1, matches[0], "1,500.00", 12, font="auto", bg_color="none")
+    edit_pdf(input_pdf, output_pdf, [edit], watermark_text="Edited copy")
+
+    text = _page_text(output_pdf)
+    assert "1,000.00" not in text
+    assert "1,500.00" in text and "Edited copy" in text
+    # New text is upright, on the original baseline, and neighbors did not move.
+    old_one, new_one = _visible_char_origin(input_pdf, "1"), _visible_char_origin(output_pdf, "1")
+    assert abs(new_one[0] - old_one[0]) < 0.5 and abs(new_one[1] - old_one[1]) < 0.25
+    old_a, new_a = _visible_char_origin(input_pdf, "A"), _visible_char_origin(output_pdf, "A")
+    assert abs(new_a[0] - old_a[0]) < 0.5 and abs(new_a[1] - old_a[1]) < 0.5
+    with pymupdf.open(str(output_pdf)) as document:
+        page = document[0]
+        assert page.rotation == rotation
+        for word in page.get_text("words"):
+            visible = to_visible_space(page, word[:4])
+            assert visible.width > visible.height  # reads left to right, not sideways
+        footer = [w for w in page.get_text("words") if w[4] == "Edited"][0]
+        assert to_visible_space(page, footer[:4]).y0 > page.rect.height - 50
+
+
+def test_edit_rect_is_checked_against_visible_page_size(tmp_path: Path) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    # A 400x600 portrait page rotated 90 degrees displays as 600 wide, 400 tall.
+    _create_rotated_pdf(input_pdf, 90, cropped=False, width=400, height=600)
+    edit_pdf(input_pdf, tmp_path / "ok.pdf", [OverlayEdit(1, (500, 100, 590, 130), "ok", 12)])
+    with pytest.raises(ValueError, match="outside page"):
+        edit_pdf(input_pdf, tmp_path / "bad.pdf", [OverlayEdit(1, (500, 100, 610, 130), "x", 12)])
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("Times-Roman", "tiro"),
+        ("TimesNewRomanPS-BoldMT", "tibo"),
+        ("Helvetica-Oblique", "heit"),
+        ("Arial-BoldItalicMT", "hebi"),
+        ("CourierNewPSMT", "cour"),
+        ("Calibri", None),
+    ],
+)
+def test_builtin_font_for(name: str, code: str | None) -> None:
+    assert builtin_font_for(name) == code
+
+
+def test_shared_glyphs_extract_as_typed(tmp_path: Path) -> None:
+    """Fonts like Windows' Times New Roman draw "-" and soft hyphen (and space
+    and no-break space) with one glyph; extraction must return what was typed."""
+
+    from io import BytesIO
+
+    from fontTools.ttLib import TTFont
+
+    font = TTFont(BytesIO(pymupdf.Font(ordering=0).buffer))
+    for table in font["cmap"].tables:
+        if table.isUnicode():
+            table.cmap[0x00AD] = table.cmap[0x002D]
+            table.cmap[0x00A0] = table.cmap[0x0020]
+    font_path = tmp_path / "shared.ttf"
+    font.save(str(font_path))
+
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    _create_sample_pdf(input_pdf)
+    edit = OverlayEdit(
+        1, (72, 200, 500, 230), "Anna-Maria Petrosyan", 12, font_file=str(font_path)
+    )
+    edit_pdf(input_pdf, output_pdf, [edit])
+
+    assert "Anna-Maria Petrosyan" in _page_text(output_pdf)
