@@ -234,8 +234,15 @@ def validate_output_path(
 
     if input_pdf == output_pdf:
         raise ValueError("Output PDF must be a new file. Refusing to overwrite the input PDF.")
-    if output_pdf.exists() and not overwrite:
-        raise FileExistsError(f"Output PDF already exists: {output_pdf}")
+    if output_pdf.exists():
+        # A hard link (or other alias) to the input would be truncated too.
+        if output_pdf.samefile(input_pdf):
+            raise ValueError(
+                "Output PDF is the same file as the input (a link to it). "
+                "Refusing to overwrite the input PDF."
+            )
+        if not overwrite:
+            raise FileExistsError(f"Output PDF already exists: {output_pdf}")
     if not output_pdf.parent.exists():
         raise FileNotFoundError(f"Output directory does not exist: {output_pdf.parent}")
     return output_pdf
@@ -285,8 +292,11 @@ def load_edits_from_json(
     with json_path.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
 
+    if isinstance(payload, dict):
+        # Also accept {"edits": [...]} or a single edit object.
+        payload = payload.get("edits", [payload])
     if not isinstance(payload, list):
-        raise ValueError("Edits JSON must be a list of edit objects.")
+        raise ValueError('Edits JSON must be a list of edit objects or {"edits": [...]}.')
 
     return [OverlayEdit.from_mapping(item, defaults=defaults) for item in payload]
 
@@ -939,20 +949,30 @@ def _baseline_text_rect(
         # Let longer text run on into the free space to the right instead of
         # shrinking, up to the next word on the line or the page margin.
         right = max(rect.x1, _free_space_right(page, rect))
-    box = pymupdf.Rect(left - inset, top, right + inset, bottom) & page.rect
+    # The 1pt inset is only undone on the right when there is free space there;
+    # otherwise the text could touch the next character.
+    right_edge = right + inset if right > rect.x1 else rect.x1
+    box = pymupdf.Rect(left - inset, top, right_edge, bottom) & page.rect
     return None if box.is_empty else to_page_space(page, box)
 
 
-def _free_space_right(page: pymupdf.Page, visible_rect: pymupdf.Rect, gap: float = 3.0) -> float:
+def _free_space_right(page: pymupdf.Page, visible_rect: pymupdf.Rect, gap: float = 1.0) -> float:
     """Visible x where the next text to the right of ``visible_rect`` starts."""
 
     limit = page.rect.x1 - 36.0  # keep a page margin
-    for word in page.get_text("words"):
-        box = to_visible_space(page, word[:4])
-        vertical_overlap = min(box.y1, visible_rect.y1) - max(box.y0, visible_rect.y0)
-        same_line = vertical_overlap > 0.5 * min(box.height, visible_rect.height)
-        if same_line and box.x0 >= visible_rect.x1 - 0.5:
-            limit = min(limit, box.x0 - gap)
+    # Look at characters, not words: replacing "ABC" in "ABCDEF" keeps "DEF",
+    # which starts right at the rectangle's edge inside the same word.
+    for block in page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                for char in span["chars"]:
+                    if not char["c"].strip():
+                        continue
+                    box = to_visible_space(page, char["bbox"])
+                    overlap = min(box.y1, visible_rect.y1) - max(box.y0, visible_rect.y0)
+                    same_line = overlap > 0.5 * min(box.height, visible_rect.height)
+                    if same_line and (box.x0 + box.x1) / 2 >= visible_rect.x1:
+                        limit = min(limit, box.x0 - gap)
     return limit
 
 

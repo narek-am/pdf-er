@@ -222,3 +222,41 @@ def test_installed_entry_point_runs(tmp_path: Path) -> None:
     )
     assert result.returncode == EXIT_OK, result.stderr
     assert json.loads(result.stdout)["count"] == 1
+
+
+def test_refuses_hard_link_to_input(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    pdf = _make_pdf(tmp_path / "in.pdf")
+    link = tmp_path / "link.pdf"
+    link.hardlink_to(pdf)
+    before = pdf.read_bytes()
+
+    code, _, err = _run(capsys, "edit", str(pdf), str(link), "--replace", "Ann", "Bob", "--force")
+    assert code == EXIT_INVALID and "same file as the input" in err["error"]["message"]
+    assert pdf.read_bytes() == before
+
+
+def test_partial_word_replacement_does_not_overlap_rest_of_word(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pdf = _make_pdf(tmp_path / "in.pdf", ["ABCDEF"])
+    out_pdf = tmp_path / "out.pdf"
+    code, out, _ = _run(capsys, "edit", str(pdf), str(out_pdf), "--replace", "ABC", "XXXXXXXX")
+    assert code == EXIT_OK
+    assert out["edits"][0]["text_scale"] < 1.0  # shrunk to stay clear of the kept "DEF"
+    with pymupdf.open(str(out_pdf)) as document:
+        words = {word[4]: word for word in document[0].get_text("words")}
+    assert words["XXXXXXXX"][2] <= words["DEF"][0] + 0.5
+
+
+def test_edits_file_accepts_edits_object(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pdf = _make_pdf(tmp_path / "in.pdf")
+    edits_file = tmp_path / "edits.json"
+    edits_file.write_text(
+        json.dumps({"edits": [{"page_number": 1, "rect": [72, 300, 300, 330], "text": "Obj"}]})
+    )
+    code, _, _ = _run(
+        capsys, "edit", str(pdf), str(tmp_path / "o.pdf"), "--edits-file", str(edits_file)
+    )
+    assert code == EXIT_OK and "Obj" in _text(tmp_path / "o.pdf")
