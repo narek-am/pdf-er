@@ -312,8 +312,36 @@ def _validate_edit_fields(edit: OverlayEdit) -> None:
         )
 
 
+def to_page_space(page: pymupdf.Page, rect: pymupdf.Rect | Sequence[float]) -> pymupdf.Rect:
+    """Convert a rectangle from visible coordinates to the page's own coordinates.
+
+    Edit rectangles use the page as it is displayed (and rendered in previews):
+    origin at the top-left corner, after the page's /Rotate is applied. PDF
+    content, annotations and redactions live in unrotated page space.
+    """
+
+    result = pymupdf.Rect(rect)
+    if page.rotation:
+        result = result * page.derotation_matrix
+        result.normalize()
+    return result
+
+
+def to_visible_space(page: pymupdf.Page, rect: pymupdf.Rect | Sequence[float]) -> pymupdf.Rect:
+    """Inverse of :func:`to_page_space`."""
+
+    result = pymupdf.Rect(rect)
+    if page.rotation:
+        result = result * page.rotation_matrix
+        result.normalize()
+    return result
+
+
 def _validate_edit_for_page(page: pymupdf.Page, edit: OverlayEdit) -> pymupdf.Rect:
-    """Validate an edit against a specific PDF page and return a normalized rect."""
+    """Validate an edit against a page and return its rect in page space.
+
+    ``edit.rect`` is in visible coordinates (see :func:`to_page_space`).
+    """
 
     _validate_edit_fields(edit)
 
@@ -329,7 +357,7 @@ def _validate_edit_for_page(page: pymupdf.Page, edit: OverlayEdit) -> pymupdf.Re
             f"Rectangle {tuple(edit.rect)} is outside page {edit.page_number} bounds "
             f"{(page_rect.x0, page_rect.y0, page_rect.x1, page_rect.y1)}."
         )
-    return rect
+    return to_page_space(page, rect)
 
 
 def validate_edit_for_document(pdf_path: str | Path, edit: OverlayEdit) -> None:
@@ -384,7 +412,8 @@ def find_visible_text_rects(
                 f"{document.page_count} pages."
             )
         page = document.load_page(page_number - 1)
-        matches = page.search_for(text)
+        # Report matches in visible coordinates, like edit rectangles.
+        matches = [to_visible_space(page, match) for match in page.search_for(text)]
 
     return [(match.x0, match.y0, match.x1, match.y1) for match in matches[:max_results]]
 
@@ -504,6 +533,10 @@ def get_text_style(page: pymupdf.Page, rect: pymupdf.Rect | Sequence[float]) -> 
             xref, name = font_xref, full_name
             break
 
+    # Positions are reported in visible coordinates, like edit rectangles.
+    visible_origin = pymupdf.Point(span["origin"])
+    if page.rotation:
+        visible_origin = visible_origin * page.rotation_matrix
     return TextStyle(
         font_name=name,
         font_size=round(float(span["size"]), 2),
@@ -512,8 +545,8 @@ def get_text_style(page: pymupdf.Page, rect: pymupdf.Rect | Sequence[float]) -> 
         italic=bool(flags & 2) or any(k in name.lower() for k in ("italic", "oblique")),
         generic_family=_generic_family_for(name, flags),
         font_xref=xref,
-        baseline_y=float(span["origin"][1]),
-        text_x=float(span["origin"][0]),
+        baseline_y=visible_origin.y,
+        text_x=visible_origin.x,
         ascender=float(span.get("ascender", 1.0)),
         descender=float(span.get("descender", -0.25)),
     )
@@ -693,6 +726,8 @@ def _baseline_text_rect(
 
     if style is None or style.baseline_y is None:
         return None
+    # Work in visible coordinates, where the text runs left to right.
+    rect = to_visible_space(page, rect)
     glyph_height = (style.ascender - style.descender) * font_size
     half_leading = (LINE_HEIGHT * font_size - glyph_height) / 2
     top = style.baseline_y - style.ascender * font_size - half_leading
@@ -705,7 +740,7 @@ def _baseline_text_rect(
         # Start where the old text started, even if the rectangle has padding.
         left = style.text_x
     box = pymupdf.Rect(left - inset, top, rect.x1 + inset, bottom) & page.rect
-    return box if not box.is_empty else None
+    return None if box.is_empty else to_page_space(page, box)
 
 
 def _insert_text(
@@ -751,25 +786,24 @@ def _insert_text(
     if style.target_baseline is not None:
         # The fallback font's metrics decide where the baseline lands, so lay
         # the text out on a scratch page first and shift the box to match.
+        # Baselines are compared in visible coordinates so rotated pages work too.
+        unrotated = to_page_space(page, page.rect)
         with pymupdf.open() as scratch:
-            scratch_page = scratch.new_page(width=page.rect.width, height=page.rect.height)
-            scratch_page.insert_htmlbox(
-                rect, content, css=css, archive=archive, scale_low=scale_low
+            scratch_page = scratch.new_page(width=unrotated.width, height=unrotated.height)
+            scratch_page.set_rotation(page.rotation)
+            _insert_htmlbox_upright(
+                scratch_page, rect, content, css=css, archive=archive, scale_low=scale_low
             )
             first_baseline = _first_baseline(scratch_page)
         if first_baseline is not None:
             shift = style.target_baseline - first_baseline
-            shifted = pymupdf.Rect(rect.x0, rect.y0 + shift, rect.x1, rect.y1 + shift)
+            visible = to_visible_space(page, rect)
+            shifted = pymupdf.Rect(visible.x0, visible.y0 + shift, visible.x1, visible.y1 + shift)
             if page.rect.contains(shifted):
-                rect = shifted
+                rect = to_page_space(page, shifted)
 
-    spare_height, _scale = page.insert_htmlbox(
-        rect,
-        content,
-        css=css,
-        archive=archive,
-        scale_low=scale_low,
-        overlay=True,
+    spare_height, _scale = _insert_htmlbox_upright(
+        page, rect, content, css=css, archive=archive, scale_low=scale_low
     )
     if spare_height < 0:
         raise ValueError(
@@ -778,12 +812,38 @@ def _insert_text(
         )
 
 
+def _insert_htmlbox_upright(
+    page: pymupdf.Page, rect: pymupdf.Rect, content: str, **kwargs: Any
+) -> tuple[float, float]:
+    """insert_htmlbox that reads upright on rotated pages.
+
+    The text is rotated by the page's /Rotate so it displays upright. PyMuPDF
+    misplaces rotated HTML boxes on pages that are both rotated and cropped,
+    so /Rotate is cleared during the insert (page space does not depend on it)
+    and restored afterwards.
+    """
+
+    rotation = page.rotation
+    if rotation:
+        page.set_rotation(0)
+    try:
+        return page.insert_htmlbox(rect, content, rotate=rotation, overlay=True, **kwargs)
+    finally:
+        if rotation:
+            page.set_rotation(rotation)
+
+
 def _first_baseline(page: pymupdf.Page) -> float | None:
+    """Visible y of the first character's baseline on ``page``."""
+
     for block in page.get_text("rawdict")["blocks"]:
         for line in block.get("lines", []):
             for span in line["spans"]:
                 if span["chars"]:
-                    return float(span["chars"][0]["origin"][1])
+                    origin = pymupdf.Point(span["chars"][0]["origin"])
+                    if page.rotation:
+                        origin = origin * page.rotation_matrix
+                    return float(origin.y)
     return None
 
 
@@ -855,11 +915,14 @@ def _apply_watermark(page: pymupdf.Page, watermark_text: str) -> None:
     """Add a subtle footer to indicate the document is an edited copy."""
 
     footer_height = 24
-    footer_rect = pymupdf.Rect(
-        page.rect.x0 + 24,
-        page.rect.y1 - footer_height - 12,
-        page.rect.x1 - 24,
-        page.rect.y1 - 12,
+    footer_rect = to_page_space(
+        page,
+        pymupdf.Rect(
+            page.rect.x0 + 24,
+            page.rect.y1 - footer_height - 12,
+            page.rect.x1 - 24,
+            page.rect.y1 - 12,
+        ),
     )
     style = ResolvedStyle(
         css_family=DEFAULT_FONT_FAMILY,
