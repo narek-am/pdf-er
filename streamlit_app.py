@@ -12,6 +12,8 @@ import streamlit as st
 
 from pdf_overlay_core import (
     AUDIT_NOTE,
+    FONT_CHOICES,
+    FONT_FILE_SUFFIXES,
     find_visible_text_rects,
     get_page_info,
     OverlayEdit,
@@ -97,6 +99,9 @@ def _save_uploaded_pdf(uploaded_file: st.runtime.uploaded_file_manager.UploadedF
         st.session_state.bg_color = "white"
         st.session_state.text_color = "black"
         st.session_state.mode = "replace"
+        st.session_state.font = "sans-serif"
+        st.session_state.bold = False
+        st.session_state.italic = False
         st.session_state.located_rects = []
         st.session_state.selected_match_index = 0
         st.session_state.pending_rect_update = None
@@ -106,6 +111,17 @@ def _save_uploaded_pdf(uploaded_file: st.runtime.uploaded_file_manager.UploadedF
     pdf_path = temp_dir / f"{file_hash}_{uploaded_file.name}"
     pdf_path.write_bytes(file_bytes)
     return pdf_path
+
+
+def _save_uploaded_font(uploaded_font: st.runtime.uploaded_file_manager.UploadedFile) -> Path:
+    font_bytes = uploaded_font.getvalue()
+    font_hash = hashlib.sha256(font_bytes).hexdigest()[:16]
+    font_dir = _session_temp_dir() / "fonts"
+    font_dir.mkdir(parents=True, exist_ok=True)
+    font_path = font_dir / f"{font_hash}_{Path(uploaded_font.name).name}"
+    if not font_path.exists():
+        font_path.write_bytes(font_bytes)
+    return font_path
 
 
 def _edit_as_display_dict(edit: OverlayEdit) -> dict[str, object]:
@@ -119,6 +135,10 @@ def _edit_as_display_dict(edit: OverlayEdit) -> dict[str, object]:
         "text_color": edit.text_color,
         "old_text": edit.old_text,
         "mode": edit.mode,
+        "font": edit.font,
+        "font_file": Path(edit.font_file).name if edit.font_file else None,
+        "bold": edit.bold,
+        "italic": edit.italic,
     }
 
 
@@ -193,8 +213,32 @@ with right_column:
     old_text = st.text_input("Old visible text (optional audit note)", key="old_visible_text")
     font_size = st.number_input("Font size", min_value=1.0, step=0.5, key="font_size")
     align = st.selectbox("Alignment", options=["left", "center", "right"], key="align")
-    bg_color = st.text_input("Background color", key="bg_color")
+    bg_color = st.text_input(
+        "Background color",
+        key="bg_color",
+        help='Named color or #RRGGBB. In replace mode, "none" keeps whatever is behind the text.',
+    )
     text_color = st.text_input("Text color", key="text_color")
+    font = st.selectbox(
+        "Font",
+        options=list(FONT_CHOICES),
+        key="font",
+        help=(
+            "auto copies the font, size, color and weight of the text under the rectangle "
+            "(font size, text color, bold and italic above are then ignored)."
+        ),
+    )
+    bold_col, italic_col = st.columns(2)
+    with bold_col:
+        bold = st.checkbox("Bold", key="bold")
+    with italic_col:
+        italic = st.checkbox("Italic", key="italic")
+    uploaded_font = st.file_uploader(
+        "Custom font file (optional)",
+        type=[suffix.lstrip(".") for suffix in FONT_FILE_SUFFIXES],
+        help="Characters the font lacks fall back to the Font choice above.",
+    )
+    font_file_path = _save_uploaded_font(uploaded_font) if uploaded_font else None
     mode = st.selectbox(
         "Mode",
         options=["replace", "overlay"],
@@ -292,6 +336,10 @@ with right_column:
         text_color=text_color,
         old_text=old_text or None,
         mode=mode,
+        font=font,
+        font_file=str(font_file_path) if font_file_path else None,
+        bold=bold,
+        italic=italic,
     )
 
     add_col, clear_col = st.columns(2)

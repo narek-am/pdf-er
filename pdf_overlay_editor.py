@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Sequence
 
 from pdf_overlay_core import (
+    FONT_CHOICES,
     OverlayEdit,
     edit_pdf,
     load_edits_from_json,
@@ -72,6 +73,25 @@ def _build_parser() -> argparse.ArgumentParser:
             "extractable. Applies to every edit that does not set its own mode."
         ),
     )
+    parser.add_argument(
+        "--font",
+        choices=FONT_CHOICES,
+        default="sans-serif",
+        help=(
+            "Font family. 'auto' copies the font, size, color and weight of the\n"
+            "text under the rectangle (reusing the PDF's embedded font when it has\n"
+            "every needed character). Applies to every edit that does not set its own."
+        ),
+    )
+    parser.add_argument(
+        "--font-file",
+        help=(
+            "Path to a .ttf/.otf/.ttc font to draw the text with. Characters it lacks\n"
+            "fall back to --font. Applies to every edit that does not set its own."
+        ),
+    )
+    parser.add_argument("--bold", action="store_true", help="Draw replacement text in bold.")
+    parser.add_argument("--italic", action="store_true", help="Draw replacement text in italic.")
     parser.add_argument(
         "--old-text",
         help="Optional visible text note for the audit log. This is user-provided metadata.",
@@ -143,6 +163,18 @@ def _parse_grouped_edit(tokens: Sequence[str]) -> OverlayEdit:
     )
 
 
+def _style_defaults(args: argparse.Namespace) -> dict[str, object]:
+    """Edit fields set by flags that also apply to --edit and --edits-file edits."""
+
+    return {
+        "mode": args.mode,
+        "font": args.font,
+        "font_file": args.font_file,
+        "bold": args.bold,
+        "italic": args.italic,
+    }
+
+
 def _collect_edits(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[OverlayEdit]:
     edits: list[OverlayEdit] = []
 
@@ -160,19 +192,20 @@ def _collect_edits(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
                 bg_color=args.bg_color,
                 text_color=args.text_color,
                 old_text=args.old_text,
-                mode=args.mode,
+                **_style_defaults(args),
             )
         )
 
     if args.edit:
         for grouped_tokens in args.edit:
             edit = _parse_grouped_edit(grouped_tokens)
-            edit.mode = args.mode
+            for field, value in _style_defaults(args).items():
+                setattr(edit, field, value)
             edits.append(edit)
 
     if args.edits_file:
-        # JSON edits may set their own "mode"; --mode is the default otherwise.
-        edits.extend(load_edits_from_json(args.edits_file, default_mode=args.mode))
+        # JSON edits may set their own mode and font fields; flags are the defaults.
+        edits.extend(load_edits_from_json(args.edits_file, defaults=_style_defaults(args)))
 
     if not edits:
         parser.error("Provide at least one edit using single-edit flags, --edit, or --edits-file.")

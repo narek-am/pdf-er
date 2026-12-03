@@ -7,8 +7,12 @@ the new text is drawn; in "overlay" mode it is only covered.
 
 from __future__ import annotations
 
+import functools
 import html
 import json
+import os
+import re
+import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,17 +39,31 @@ NAMED_COLORS: dict[str, ColorValue] = {
 ALIGNMENTS: tuple[Alignment, ...] = ("left", "center", "right")
 EDIT_MODES: tuple[EditMode, ...] = ("replace", "overlay")
 
-# Generic CSS family. MuPDF picks a matching base font and falls back per
+# Generic CSS families. MuPDF picks a matching base font and falls back per
 # character to bundled Noto fonts, so Armenian, Arabic, CJK, etc. render.
+GENERIC_FONT_FAMILIES: tuple[str, ...] = ("sans-serif", "serif", "monospace")
+# "auto" copies font, size, color and weight from the text under the rectangle.
+AUTO_FONT = "auto"
+FONT_CHOICES: tuple[str, ...] = (*GENERIC_FONT_FAMILIES, AUTO_FONT)
 DEFAULT_FONT_FAMILY = "sans-serif"
+FONT_FILE_SUFFIXES = (".ttf", ".otf", ".ttc")
+# Extra font folders for "auto" matching, separated by os.pathsep.
+FONT_DIRS_ENV = "PDF_ER_FONT_DIRS"
 MIN_FONT_SIZE = 4.0
 LINE_HEIGHT = 1.15
+HTML_BOX_INSET = 1.0
 
 AUDIT_NOTE = (
     "This audit log describes visual edits to a new PDF copy. In 'replace' mode the "
     "content under each rectangle was removed from the copy; in 'overlay' mode it was "
     "only covered and may still be extractable. The original PDF is unchanged."
 )
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
 
 
 @dataclass(slots=True)
@@ -61,13 +79,25 @@ class OverlayEdit:
     align: Alignment = "left"
     old_text: str | None = None
     mode: EditMode = "replace"
+    font: str = DEFAULT_FONT_FAMILY
+    font_file: str | None = None
+    bold: bool = False
+    italic: bool = False
 
     @classmethod
     def from_mapping(
-        cls, payload: Mapping[str, Any], *, default_mode: EditMode = "replace"
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        defaults: Mapping[str, Any] | None = None,
     ) -> "OverlayEdit":
-        """Create an edit from a JSON-style mapping."""
+        """Create an edit from a JSON-style mapping.
 
+        ``defaults`` fills in fields the payload leaves out (used by the CLI so
+        flags like ``--mode`` or ``--font`` apply to JSON edits too).
+        """
+
+        payload = {**(defaults or {}), **payload}
         rect_value = payload.get("rect")
         if not isinstance(rect_value, Sequence) or len(rect_value) != 4:
             raise ValueError("Each edit must include a rect with exactly 4 numbers.")
@@ -83,7 +113,13 @@ class OverlayEdit:
             old_text=None
             if payload.get("old_text") in (None, "")
             else str(payload.get("old_text")),
-            mode=str(payload.get("mode", default_mode)).lower(),  # type: ignore[arg-type]
+            mode=str(payload.get("mode", "replace")).lower(),  # type: ignore[arg-type]
+            font=str(payload.get("font") or DEFAULT_FONT_FAMILY).lower(),
+            font_file=None
+            if payload.get("font_file") in (None, "")
+            else str(payload.get("font_file")),
+            bold=_as_bool(payload.get("bold", False)),
+            italic=_as_bool(payload.get("italic", False)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -107,12 +143,47 @@ class AuditEntry:
     background_color: str
     align: Alignment
     mode: EditMode
+    font_used: str
     timestamp: str
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe representation."""
 
         return asdict(self)
+
+
+@dataclass(slots=True)
+class TextStyle:
+    """Style of existing text on a page, as read from its first overlapping span."""
+
+    font_name: str
+    font_size: float
+    color: str
+    bold: bool
+    italic: bool
+    generic_family: str
+    font_xref: int | None = None
+    baseline_y: float | None = None
+    text_x: float | None = None  # where the first character under the rectangle starts
+    ascender: float = 1.0
+    descender: float = -0.25
+
+
+@dataclass(slots=True)
+class ResolvedStyle:
+    """The style actually used to draw one edit's text."""
+
+    css_family: str
+    font_size: float
+    text_color: str
+    bold: bool
+    italic: bool
+    description: str
+    font_faces: list[tuple[str, bytes, str]]  # (css family, font bytes, file name)
+    # Where to lay the text out, when it differs from the edit rectangle.
+    text_rect: pymupdf.Rect | None = None
+    # Baseline (y) the first line of text should sit on, when matching original text.
+    target_baseline: float | None = None
 
 
 @dataclass(slots=True)
@@ -181,8 +252,19 @@ def parse_color(color: str) -> ColorValue:
     )
 
 
+NO_FILL_COLORS = ("none", "transparent")
+
+
+def parse_fill_color(color: str) -> ColorValue | None:
+    """Like parse_color, but "none"/"transparent" mean no fill (returns None)."""
+
+    if color.strip().lower() in NO_FILL_COLORS:
+        return None
+    return parse_color(color)
+
+
 def load_edits_from_json(
-    edits_file: str | Path, *, default_mode: EditMode = "replace"
+    edits_file: str | Path, *, defaults: Mapping[str, Any] | None = None
 ) -> list[OverlayEdit]:
     """Load a list of overlay edits from JSON."""
 
@@ -196,7 +278,7 @@ def load_edits_from_json(
     if not isinstance(payload, list):
         raise ValueError("Edits JSON must be a list of edit objects.")
 
-    return [OverlayEdit.from_mapping(item, default_mode=default_mode) for item in payload]
+    return [OverlayEdit.from_mapping(item, defaults=defaults) for item in payload]
 
 
 def _validate_edit_fields(edit: OverlayEdit) -> None:
@@ -208,6 +290,10 @@ def _validate_edit_fields(edit: OverlayEdit) -> None:
         raise ValueError("Alignment must be one of: left, center, right.")
     if edit.mode not in EDIT_MODES:
         raise ValueError("Mode must be one of: replace, overlay.")
+    if edit.font not in FONT_CHOICES:
+        raise ValueError(f"Font must be one of: {', '.join(FONT_CHOICES)}.")
+    if edit.font_file is not None:
+        _load_font_file(edit.font_file)
     if not edit.text.strip():
         raise ValueError("Replacement text must not be empty.")
 
@@ -217,8 +303,13 @@ def _validate_edit_fields(edit: OverlayEdit) -> None:
             "Rectangle coordinates are invalid. Expected x1 < x2 and y1 < y2."
         )
 
-    parse_color(edit.bg_color)
+    fill = parse_fill_color(edit.bg_color)
     parse_color(edit.text_color)
+    if fill is None and edit.mode == "overlay":
+        raise ValueError(
+            "Overlay mode needs a background color to cover the old text; "
+            "use replace mode for a transparent background."
+        )
 
 
 def _validate_edit_for_page(page: pymupdf.Page, edit: OverlayEdit) -> pymupdf.Rect:
@@ -331,10 +422,290 @@ def _css_color(color: str) -> str:
     )
 
 
-def _text_to_html(text: str) -> str:
-    """Escape user text and keep explicit line breaks."""
+# Glyph pairs that fonts ligate into a glyph with no Unicode code point of its
+# own, so extraction returns the wrong character. An empty inline element
+# between them splits the shaping run without changing how the text looks.
+_LIGATURE_BREAKS: tuple[tuple[str, str], ...] = (
+    ("\u0578", "\u0582"),  # Armenian "ու"
+    ("\u0548", "\u0582"),  # Armenian "Ու"
+)
 
-    return "<br>".join(html.escape(line) for line in text.split("\n"))
+
+def _text_to_html(text: str) -> str:
+    """Escape user text, keep explicit line breaks, and avoid lossy ligatures."""
+
+    lines = []
+    for line in text.split("\n"):
+        escaped = html.escape(line)
+        for first, second in _LIGATURE_BREAKS:
+            escaped = escaped.replace(first + second, f"{first}<span></span>{second}")
+        lines.append(escaped)
+    return "<br>".join(lines)
+
+
+def _load_font_file(font_file: str | Path) -> tuple[Path, pymupdf.Font]:
+    path = Path(font_file).expanduser().resolve()
+    if path.suffix.lower() not in FONT_FILE_SUFFIXES:
+        raise ValueError(f"Font file must be one of {', '.join(FONT_FILE_SUFFIXES)}: {path}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Font file not found: {path}")
+    try:
+        font = pymupdf.Font(fontfile=str(path))
+    except Exception as exc:  # MuPDF raises a generic error for bad fonts
+        raise ValueError(f"Could not load font file {path}: {exc}") from exc
+    return path, font
+
+
+def _color_int_to_hex(color: int) -> str:
+    return "#{:06x}".format(color & 0xFFFFFF)
+
+
+def _strip_subset_prefix(font_name: str) -> str:
+    # Embedded subsets are named like "ABCDEF+Arial-BoldMT".
+    if len(font_name) > 7 and font_name[6] == "+" and font_name[:6].isupper():
+        return font_name[7:]
+    return font_name
+
+
+def _generic_family_for(font_name: str, flags: int) -> str:
+    lowered = font_name.lower()
+    if flags & 8 or any(key in lowered for key in ("courier", "mono", "consol")):
+        return "monospace"
+    if flags & 4 or any(key in lowered for key in ("times", "serif", "georgia", "garamond")):
+        if "sans" not in lowered:
+            return "serif"
+    return "sans-serif"
+
+
+def get_text_style(page: pymupdf.Page, rect: pymupdf.Rect | Sequence[float]) -> TextStyle | None:
+    """Return the style of the text span that overlaps ``rect`` the most."""
+
+    target = pymupdf.Rect(rect)
+    best: tuple[float, dict[str, Any]] | None = None
+    for block in page.get_text("dict", clip=target)["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                if not span["text"].strip():
+                    continue
+                overlap = abs(pymupdf.Rect(span["bbox"]) & target)
+                if best is None or overlap > best[0]:
+                    best = (overlap, span)
+    if best is None:
+        return None
+
+    span = best[1]
+    name = _strip_subset_prefix(span["font"])
+    flags = int(span["flags"])
+    xref = None
+    for font_xref, _ext, _type, basefont, *_rest in page.get_fonts():
+        full_name = _strip_subset_prefix(basefont)
+        # MuPDF truncates long span font names, so a prefix match is enough.
+        if full_name == name or (len(name) >= 8 and full_name.startswith(name)):
+            xref, name = font_xref, full_name
+            break
+
+    return TextStyle(
+        font_name=name,
+        font_size=round(float(span["size"]), 2),
+        color=_color_int_to_hex(int(span["color"])),
+        bold=bool(flags & 16) or "bold" in name.lower(),
+        italic=bool(flags & 2) or any(k in name.lower() for k in ("italic", "oblique")),
+        generic_family=_generic_family_for(name, flags),
+        font_xref=xref,
+        baseline_y=float(span["origin"][1]),
+        text_x=float(span["origin"][0]),
+        ascender=float(span.get("ascender", 1.0)),
+        descender=float(span.get("descender", -0.25)),
+    )
+
+
+def _font_covers(font: pymupdf.Font, text: str) -> bool:
+    return all(font.has_glyph(ord(char)) for char in text if not char.isspace())
+
+
+def _embedded_font_face(
+    document: pymupdf.Document, xref: int | None, text: str
+) -> tuple[bytes, str] | None:
+    """Extract an embedded font if it can draw every character of ``text``."""
+
+    if not xref:
+        return None
+    try:
+        _name, ext, _type, buffer = document.extract_font(xref)
+    except Exception:  # noqa: BLE001 - unsupported or damaged font object
+        return None
+    if not buffer or ext not in ("ttf", "otf", "cff", "pfa", "pfb"):
+        return None
+    try:
+        font = pymupdf.Font(fontbuffer=buffer)
+    except Exception:  # noqa: BLE001
+        return None
+    # Embedded fonts are usually subsets; mixing in fallback glyphs looks wrong.
+    if not _font_covers(font, text):
+        return None
+    return buffer, f"embedded_{xref}.{ext}"
+
+
+_FONT_STYLE_WORDS = {"regular": "", "roman": "", "book": "", "normal": "", "oblique": "italic"}
+
+
+def normalize_font_name(name: str) -> str:
+    """Reduce a font name to a key comparable across PDFs and font files.
+
+    "Arial-BoldMT", "Arial Bold" and "ArialBold" all become "arialbold";
+    "TimesNewRomanPSMT" becomes "timesnewroman", "Times-Roman" becomes "times".
+    """
+
+    name = _strip_subset_prefix(name).strip()
+    if "-" in name:
+        # PostScript style: "Family-Style", e.g. "Arial-BoldItalicMT".
+        family, _, style = name.partition("-")
+        style = re.sub(r"(PSMT|MT|PS)$", "", style)
+        style_words = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+", style)
+    else:
+        # Full name style: "Family Style", e.g. "Liberation Sans Bold Italic".
+        words = name.split()
+        family, style_words = words[0] if words else "", words[1:]
+    family = re.sub(r"(PSMT|MT|PS)$", "", family)
+    key = family + "".join(
+        # "Roman" is only a style word after a hyphen ("Times-Roman"), never
+        # inside a family name ("Times New Roman").
+        _FONT_STYLE_WORDS.get(word.lower(), word.lower())
+        if "-" in name or word.lower() != "roman"
+        else word.lower()
+        for word in style_words
+    )
+    return re.sub(r"[^a-z0-9]", "", key.lower())
+
+
+def _default_font_dirs() -> list[Path]:
+    dirs = [Path(entry) for entry in os.environ.get(FONT_DIRS_ENV, "").split(os.pathsep) if entry]
+    home = Path.home()
+    if sys.platform == "darwin":
+        dirs += [home / "Library/Fonts", Path("/Library/Fonts"), Path("/System/Library/Fonts")]
+    elif sys.platform.startswith("win"):
+        windir = Path(os.environ.get("WINDIR", "C:/Windows"))
+        dirs += [windir / "Fonts", home / "AppData/Local/Microsoft/Windows/Fonts"]
+    else:
+        dirs += [home / ".fonts", home / ".local/share/fonts", Path("/usr/share/fonts"),
+                 Path("/usr/local/share/fonts")]
+    return dirs
+
+
+@functools.lru_cache(maxsize=8)
+def _font_index(font_dirs: tuple[Path, ...]) -> dict[str, Path]:
+    """Map normalized font names to font files found under ``font_dirs``."""
+
+    index: dict[str, Path] = {}
+    for directory in font_dirs:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob("*")):
+            if path.suffix.lower() not in FONT_FILE_SUFFIXES or not path.is_file():
+                continue
+            index.setdefault(normalize_font_name(path.stem), path)
+            try:
+                index.setdefault(normalize_font_name(pymupdf.Font(fontfile=str(path)).name), path)
+            except Exception:  # noqa: BLE001 - skip unreadable font files
+                continue
+    return index
+
+
+def find_installed_font(
+    font_name: str, font_dirs: Sequence[str | Path] | None = None
+) -> Path | None:
+    """Find an installed font file whose name matches a PDF font name."""
+
+    if font_dirs is None:
+        font_dirs = _default_font_dirs()
+    dirs = tuple(Path(directory) for directory in font_dirs)
+    return _font_index(dirs).get(normalize_font_name(font_name))
+
+
+def resolve_style(page: pymupdf.Page, rect: pymupdf.Rect, edit: OverlayEdit) -> ResolvedStyle:
+    """Work out the font and style to draw an edit with.
+
+    Must be called before the old content is removed, since "auto" reads it.
+    """
+
+    family = edit.font if edit.font in GENERIC_FONT_FAMILIES else DEFAULT_FONT_FAMILY
+    font_size, text_color = edit.font_size, edit.text_color
+    bold, italic = edit.bold, edit.italic
+    faces: list[tuple[str, bytes, str]] = []
+    description = family
+    style: TextStyle | None = None
+
+    if edit.font == AUTO_FONT:
+        style = get_text_style(page, rect)
+        if style is None:
+            description = f"{family} (auto: no text found under the rectangle)"
+        else:
+            font_size, text_color = style.font_size, style.color
+            bold, italic = style.bold, style.italic
+            family = style.generic_family
+            embedded = _embedded_font_face(page.parent, style.font_xref, edit.text)
+            installed = None if embedded else find_installed_font(style.font_name)
+            if embedded is not None:
+                faces.append(("matched", embedded[0], embedded[1]))
+                description = f"embedded:{style.font_name}"
+            elif installed is not None:
+                file_name = f"matched{installed.suffix.lower()}"
+                faces.append(("matched", installed.read_bytes(), file_name))
+                description = f"installed:{installed.name} (for {style.font_name})"
+            else:
+                description = f"{family} (closest to {style.font_name})"
+            if faces:
+                # The matched face already carries its weight and slant.
+                bold = italic = False
+
+    if edit.font_file is not None:
+        path, _font = _load_font_file(edit.font_file)
+        faces.insert(0, ("custom", path.read_bytes(), f"custom{path.suffix.lower()}"))
+        description = f"file:{path.name}"
+
+    css_family = ", ".join([*(name for name, _data, _file in faces), family])
+    return ResolvedStyle(
+        css_family=css_family,
+        font_size=font_size,
+        text_color=text_color,
+        bold=bold,
+        italic=italic,
+        description=description,
+        font_faces=faces,
+        text_rect=_baseline_text_rect(page, rect, style, font_size, edit.align),
+        target_baseline=style.baseline_y if style else None,
+    )
+
+
+def _baseline_text_rect(
+    page: pymupdf.Page,
+    rect: pymupdf.Rect,
+    style: TextStyle | None,
+    font_size: float,
+    align: Alignment = "left",
+) -> pymupdf.Rect | None:
+    """Box to lay text out in so its first baseline matches the original text.
+
+    HTML layout centers the glyphs (ascender to descender) inside each line box,
+    so the box top is the baseline minus the ascender minus half the leading.
+    The box is allowed to grow downward so the text keeps its original size.
+    """
+
+    if style is None or style.baseline_y is None:
+        return None
+    glyph_height = (style.ascender - style.descender) * font_size
+    half_leading = (LINE_HEIGHT * font_size - glyph_height) / 2
+    top = style.baseline_y - style.ascender * font_size - half_leading
+    bottom = max(rect.y1, top + LINE_HEIGHT * font_size + 1)
+    # MuPDF's HTML layout insets text by 1pt; undo it so the text starts
+    # exactly where the original did.
+    inset = HTML_BOX_INSET
+    left = rect.x0
+    if align == "left" and style.text_x is not None and rect.x0 <= style.text_x < rect.x1:
+        # Start where the old text started, even if the rectangle has padding.
+        left = style.text_x
+    box = pymupdf.Rect(left - inset, top, rect.x1 + inset, bottom) & page.rect
+    return box if not box.is_empty else None
 
 
 def _insert_text(
@@ -342,9 +713,8 @@ def _insert_text(
     rect: pymupdf.Rect,
     text: str,
     *,
-    font_size: float,
+    style: ResolvedStyle,
     align: Alignment,
-    text_color: str,
     min_font_size: float = MIN_FONT_SIZE,
 ) -> None:
     """Draw Unicode text into a rectangle, shrinking it if needed to fit.
@@ -354,21 +724,51 @@ def _insert_text(
     fonts that contain the needed glyphs.
     """
 
+    archive = None
+    font_face_css = ""
+    if style.font_faces:
+        archive = pymupdf.Archive()
+        for name, data, file_name in style.font_faces:
+            archive.add((data, file_name))
+            font_face_css += f"@font-face {{ font-family: {name}; src: url({file_name}); }} "
+
     css = (
-        "* {"
-        f" font-family: {DEFAULT_FONT_FAMILY};"
-        f" font-size: {font_size}px;"
+        font_face_css
+        + "* {"
+        f" font-family: {style.css_family};"
+        f" font-size: {style.font_size}px;"
+        f" font-weight: {'bold' if style.bold else 'normal'};"
+        f" font-style: {'italic' if style.italic else 'normal'};"
         f" line-height: {LINE_HEIGHT};"
-        f" color: {_css_color(text_color)};"
+        f" color: {_css_color(style.text_color)};"
         f" text-align: {align};"
         " margin: 0; padding: 0;"
         " }"
     )
+    content = _text_to_html(text)
+    scale_low = min(1.0, min_font_size / style.font_size)
+
+    if style.target_baseline is not None:
+        # The fallback font's metrics decide where the baseline lands, so lay
+        # the text out on a scratch page first and shift the box to match.
+        with pymupdf.open() as scratch:
+            scratch_page = scratch.new_page(width=page.rect.width, height=page.rect.height)
+            scratch_page.insert_htmlbox(
+                rect, content, css=css, archive=archive, scale_low=scale_low
+            )
+            first_baseline = _first_baseline(scratch_page)
+        if first_baseline is not None:
+            shift = style.target_baseline - first_baseline
+            shifted = pymupdf.Rect(rect.x0, rect.y0 + shift, rect.x1, rect.y1 + shift)
+            if page.rect.contains(shifted):
+                rect = shifted
+
     spare_height, _scale = page.insert_htmlbox(
         rect,
-        _text_to_html(text),
+        content,
         css=css,
-        scale_low=min(1.0, min_font_size / font_size),
+        archive=archive,
+        scale_low=scale_low,
         overlay=True,
     )
     if spare_height < 0:
@@ -378,49 +778,77 @@ def _insert_text(
         )
 
 
-def remove_content_in_rect(page: pymupdf.Page, rect: pymupdf.Rect, fill_color: str) -> None:
+def _first_baseline(page: pymupdf.Page) -> float | None:
+    for block in page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                if span["chars"]:
+                    return float(span["chars"][0]["origin"][1])
+    return None
+
+
+def remove_content_in_rect(
+    page: pymupdf.Page, rect: pymupdf.Rect, fill_color: str = "none"
+) -> None:
     """Permanently remove text under ``rect`` and fill the area.
 
     Images and vector graphics are left untouched, so backgrounds, lines and
     logos that merely overlap the area survive. Only text is deleted.
     """
 
-    page.add_redact_annot(rect, fill=parse_color(fill_color))
+    outside = [
+        word for word in page.get_text("words") if not pymupdf.Rect(word[:4]).intersects(rect)
+    ]
+    page.add_redact_annot(rect, fill=parse_fill_color(fill_color) or False)
     page.apply_redactions(
         images=pymupdf.PDF_REDACT_IMAGE_NONE,
         graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
     )
+    _check_text_did_not_move(page, outside)
+
+
+def _check_text_did_not_move(page: pymupdf.Page, words_before: list[tuple]) -> None:
+    """Fail loudly if removing text moved other text on the page.
+
+    PyMuPDF 2.0-2.2 (MuPDF 1.28.5+) miscalculates the gap left by removed
+    glyphs, so words after the rectangle on the same line slide left. That
+    would silently corrupt the document, so refuse instead.
+    """
+
+    remaining: dict[str, list[tuple[float, float]]] = {}
+    for word in page.get_text("words"):
+        remaining.setdefault(word[4], []).append((word[0], word[1]))
+    for word in words_before:
+        positions = remaining.get(word[4], [])
+        if not any(abs(x - word[0]) < 0.5 and abs(y - word[1]) < 0.5 for x, y in positions):
+            raise RuntimeError(
+                f"Removing text moved the word {word[4]!r} elsewhere on the page. "
+                f"This is a known problem in PyMuPDF {pymupdf.VersionBind}; "
+                'install a version below 2.0 (pip install "PyMuPDF<2.0").'
+            )
 
 
 def apply_overlay_edit(
     page: pymupdf.Page,
     rect: pymupdf.Rect,
-    text: str,
-    font_size: float,
-    align: Alignment,
-    bg_color: str,
-    text_color: str,
-    mode: EditMode = "replace",
-) -> None:
+    edit: OverlayEdit,
+) -> ResolvedStyle:
     """Remove or cover the target area and place replacement text on top."""
 
-    fill_color = parse_color(bg_color)
-    parse_color(text_color)
+    fill_color = parse_fill_color(edit.bg_color)
+    style = resolve_style(page, rect, edit)
 
-    if mode == "replace":
-        remove_content_in_rect(page, rect, bg_color)
+    if edit.mode == "replace":
+        remove_content_in_rect(page, rect, edit.bg_color)
 
-    # Draw a solid background so the area looks clean even over images or graphics.
-    page.draw_rect(rect, color=fill_color, fill=fill_color, width=0, overlay=True)
+    if fill_color is not None:
+        # Solid background so the area looks clean even over images or graphics.
+        # With "none" the removed text simply disappears and whatever is behind
+        # it (colored backgrounds, lines, neighboring glyphs) stays visible.
+        page.draw_rect(rect, color=fill_color, fill=fill_color, width=0, overlay=True)
 
-    _insert_text(
-        page,
-        rect,
-        text,
-        font_size=font_size,
-        align=align,
-        text_color=text_color,
-    )
+    _insert_text(page, style.text_rect or rect, edit.text, style=style, align=edit.align)
+    return style
 
 
 def _apply_watermark(page: pymupdf.Page, watermark_text: str) -> None:
@@ -433,23 +861,27 @@ def _apply_watermark(page: pymupdf.Page, watermark_text: str) -> None:
         page.rect.x1 - 24,
         page.rect.y1 - 12,
     )
-    _insert_text(
-        page,
-        footer_rect,
-        watermark_text,
+    style = ResolvedStyle(
+        css_family=DEFAULT_FONT_FAMILY,
         font_size=10,
-        align="right",
         text_color="#666666",
+        bold=False,
+        italic=False,
+        description=DEFAULT_FONT_FAMILY,
+        font_faces=[],
     )
+    _insert_text(page, footer_rect, watermark_text, style=style, align="right")
 
 
 def _build_audit_entries(
     input_path: Path,
     output_path: Path,
     edits: Sequence[OverlayEdit],
+    styles: Sequence[ResolvedStyle | None] | None = None,
     timestamp: str | None = None,
 ) -> list[AuditEntry]:
     entry_time = timestamp or datetime.now(timezone.utc).isoformat()
+    resolved = list(styles) if styles is not None else [None] * len(edits)
     return [
         AuditEntry(
             original_file_name=input_path.name,
@@ -458,14 +890,15 @@ def _build_audit_entries(
             coordinates=edit.rect,
             old_visible_text=edit.old_text,
             new_text=edit.text,
-            font_size=edit.font_size,
-            text_color=edit.text_color,
+            font_size=style.font_size if style else edit.font_size,
+            text_color=style.text_color if style else edit.text_color,
             background_color=edit.bg_color,
             align=edit.align,
             mode=edit.mode,
+            font_used=style.description if style else edit.font,
             timestamp=entry_time,
         )
-        for edit in edits
+        for edit, style in zip(edits, resolved)
     ]
 
 
@@ -473,8 +906,9 @@ def _apply_edits_to_document(
     document: pymupdf.Document,
     edits: Sequence[OverlayEdit],
     watermark_text: str | None = None,
-) -> set[int]:
+) -> list[ResolvedStyle]:
     edited_pages: set[int] = set()
+    styles: list[ResolvedStyle] = []
 
     for edit in edits:
         if edit.page_number > document.page_count:
@@ -485,16 +919,7 @@ def _apply_edits_to_document(
 
         page = document.load_page(edit.page_number - 1)
         rect = _validate_edit_for_page(page, edit)
-        apply_overlay_edit(
-            page=page,
-            rect=rect,
-            text=edit.text,
-            font_size=edit.font_size,
-            align=edit.align,
-            bg_color=edit.bg_color,
-            text_color=edit.text_color,
-            mode=edit.mode,
-        )
+        styles.append(apply_overlay_edit(page, rect, edit))
         edited_pages.add(edit.page_number)
 
     if watermark_text:
@@ -502,7 +927,7 @@ def _apply_edits_to_document(
             page = document.load_page(page_number - 1)
             _apply_watermark(page, watermark_text)
 
-    return edited_pages
+    return styles
 
 
 def edit_pdf(
@@ -520,10 +945,16 @@ def edit_pdf(
     output_pdf = validate_output_path(input_pdf, output_path)
 
     with pymupdf.open(str(input_pdf)) as document:
-        _apply_edits_to_document(document, edits, watermark_text=watermark_text)
+        styles = _apply_edits_to_document(document, edits, watermark_text=watermark_text)
+        try:
+            # Fonts added for the new text are embedded whole (several MB for
+            # CJK); keep only the glyphs actually used.
+            document.subset_fonts()
+        except Exception:  # noqa: BLE001 - a bigger file is better than no file
+            pass
         document.save(str(output_pdf), garbage=4, deflate=True)
 
-    return _build_audit_entries(input_pdf, output_pdf, edits)
+    return _build_audit_entries(input_pdf, output_pdf, edits, styles)
 
 
 def save_audit_log(
