@@ -7,8 +7,12 @@ from pathlib import Path
 import pymupdf
 import pytest
 
+import pdf_overlay_core
 from pdf_overlay_core import (
     OverlayEdit,
+    find_installed_font,
+    get_text_style,
+    normalize_font_name,
     edit_pdf,
     find_visible_text_rects,
     render_preview_with_edits,
@@ -182,9 +186,8 @@ def test_replace_mode_keeps_images_under_rect(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("label", "text", "font_hint"),
     [
-        # Avoids the "ու" ligature: it renders correctly, but MuPDF's bundled
-        # Armenian font maps it back to the wrong character on text extraction.
-        ("armenian", "Գին՝ 1,500 դրամ", "Armenian"),
+        # Includes "ու" and "Ու", which fonts ligate and used to extract wrongly.
+        ("armenian", "Ուղարկված գումար՝ 1,500", "Armenian"),
         ("arabic", "مرحبا", "Arabic"),
         ("chinese", "金额：1,500 元", None),
         ("latin", "Grüße – €1,500", None),
@@ -249,7 +252,7 @@ def test_unicode_watermark(tmp_path: Path) -> None:
 def test_mode_from_mapping_and_validation(tmp_path: Path) -> None:
     payload = {"page_number": 1, "rect": [150, 58, 280, 80], "text": "x"}
     assert OverlayEdit.from_mapping(payload).mode == "replace"
-    assert OverlayEdit.from_mapping(payload, default_mode="overlay").mode == "overlay"
+    assert OverlayEdit.from_mapping(payload, defaults={"mode": "overlay"}).mode == "overlay"
     assert OverlayEdit.from_mapping({**payload, "mode": "Overlay"}).mode == "overlay"
 
     input_pdf = tmp_path / "input.pdf"
@@ -257,3 +260,219 @@ def test_mode_from_mapping_and_validation(tmp_path: Path) -> None:
     bad = OverlayEdit.from_mapping({**payload, "mode": "erase"})
     with pytest.raises(ValueError, match="Mode"):
         edit_pdf(input_pdf, tmp_path / "output.pdf", [bad])
+
+
+# --- fonts -----------------------------------------------------------------
+
+
+def _write_test_font(directory: Path) -> Path:
+    """Write a real TrueType font that ships inside MuPDF (no system fonts needed)."""
+
+    font_path = directory / "DroidSansFallback.ttf"
+    font_path.write_bytes(pymupdf.Font(ordering=0).buffer)
+    return font_path
+
+
+def _fonts_used(pdf_path: Path) -> str:
+    with pymupdf.open(str(pdf_path)) as document:
+        return " | ".join(font[3] for font in document[0].get_fonts())
+
+
+def _create_styled_pdf(
+    pdf_path: Path, *, fontname: str = "tibo", fontbuffer: bytes | None = None,
+    subset: bool = False,
+) -> None:
+    document = pymupdf.open()
+    page = document.new_page()
+    if fontbuffer is not None:
+        page.insert_font(fontname="F1", fontbuffer=fontbuffer)
+        fontname = "F1"
+    page.insert_text(
+        (72, 72), "Total due: 1,000.00 AMD", fontname=fontname, fontsize=14, color=(0.8, 0, 0)
+    )
+    if subset:
+        document.subset_fonts()
+    document.save(str(pdf_path))
+    document.close()
+
+
+def _char_origin(pdf_path: Path, char: str) -> tuple[float, float]:
+    with pymupdf.open(str(pdf_path)) as document:
+        for block in document[0].get_text("rawdict")["blocks"]:
+            for line in block.get("lines", []):
+                for span in line["spans"]:
+                    for item in span["chars"]:
+                        if item["c"] == char:
+                            return item["origin"]
+    raise AssertionError(f"{char!r} not found")
+
+
+def test_custom_font_file(tmp_path: Path) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    _create_sample_pdf(input_pdf)
+    font_path = _write_test_font(tmp_path)
+
+    edit = OverlayEdit(
+        page_number=1, rect=(150, 55, 400, 85), text="US$ 1,500.00", font_size=12,
+        font_file=str(font_path),
+    )
+    audit = edit_pdf(input_pdf, output_pdf, [edit])
+
+    assert "Droid Sans Fallback" in _fonts_used(output_pdf)
+    assert audit[0].font_used == "file:DroidSansFallback.ttf"
+    assert "US$ 1,500.00" in _page_text(output_pdf)
+
+
+def test_bad_font_file_is_rejected(tmp_path: Path) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    _create_sample_pdf(input_pdf)
+    fake_font = tmp_path / "fake.ttf"
+    fake_font.write_bytes(b"not a font")
+
+    edit = OverlayEdit(1, (150, 55, 400, 85), "x", 12, font_file=str(fake_font))
+    with pytest.raises(ValueError, match="Could not load font"):
+        edit_pdf(input_pdf, tmp_path / "output.pdf", [edit])
+
+
+def test_bold_italic_generic_font(tmp_path: Path) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    _create_sample_pdf(input_pdf)
+
+    edit = OverlayEdit(1, (150, 55, 400, 85), "Approved", 12, font="serif", bold=True, italic=True)
+    edit_pdf(input_pdf, output_pdf, [edit])
+
+    assert "Bold Italic" in _fonts_used(output_pdf)
+
+
+def test_auto_font_matches_size_color_weight_and_position(tmp_path: Path) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    _create_styled_pdf(input_pdf)  # Times-Bold, 14pt, red
+
+    rect = find_visible_text_rects(input_pdf, 1, "1,000.00")[0]
+    with pymupdf.open(str(input_pdf)) as document:
+        style = get_text_style(document[0], rect)
+    assert style is not None
+    assert (style.font_size, style.color, style.bold) == (14.0, "#cc0000", True)
+    assert style.generic_family == "serif"
+
+    edit = OverlayEdit(1, rect, "1,500.00", font_size=9, font="auto", bg_color="none")
+    audit = edit_pdf(input_pdf, output_pdf, [edit])
+
+    assert audit[0].font_size == 14.0
+    assert audit[0].text_color == "#cc0000"
+    assert "Bold" in _fonts_used(output_pdf)
+    old_x, old_y = _char_origin(input_pdf, "1")
+    new_x, new_y = _char_origin(output_pdf, "1")
+    assert abs(new_x - old_x) < 0.5
+    assert abs(new_y - old_y) < 0.25
+
+
+def test_auto_font_reuses_embedded_font(tmp_path: Path) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    _create_styled_pdf(input_pdf, fontbuffer=pymupdf.Font(ordering=0).buffer)
+
+    rect = find_visible_text_rects(input_pdf, 1, "1,000.00")[0]
+    audit = edit_pdf(input_pdf, output_pdf, [OverlayEdit(1, rect, "1,500.00", 9, font="auto")])
+
+    assert audit[0].font_used == "embedded:Droid Sans Fallback Regular"
+
+
+def test_auto_font_uses_installed_font_for_subset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    # A subset has no "5", so the embedded copy cannot draw "1,500.00".
+    _create_styled_pdf(input_pdf, fontbuffer=pymupdf.Font(ordering=0).buffer, subset=True)
+    font_dir = tmp_path / "fonts"
+    font_dir.mkdir()
+    _write_test_font(font_dir)
+    monkeypatch.setattr(pdf_overlay_core, "_default_font_dirs", lambda: [font_dir])
+
+    rect = find_visible_text_rects(input_pdf, 1, "1,000.00")[0]
+    audit = edit_pdf(input_pdf, output_pdf, [OverlayEdit(1, rect, "1,500.00", 9, font="auto")])
+
+    assert audit[0].font_used.startswith("installed:DroidSansFallback.ttf")
+    # Added fonts are subset, so the copy stays small.
+    assert output_pdf.stat().st_size < 200_000
+
+
+def test_auto_font_without_text_falls_back(tmp_path: Path) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    _create_sample_pdf(input_pdf)
+
+    edit = OverlayEdit(1, (300, 300, 400, 330), "Note", 12, font="auto")
+    audit = edit_pdf(input_pdf, output_pdf, [edit])
+
+    assert "no text found" in audit[0].font_used
+    assert "Note" in _page_text(output_pdf)
+
+
+def test_find_installed_font(tmp_path: Path) -> None:
+    _write_test_font(tmp_path)
+    assert find_installed_font("ABCDEF+Droid Sans Fallback Regular", [tmp_path]) is not None
+    assert find_installed_font("Arial-BoldMT", [tmp_path]) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "key"),
+    [
+        ("Arial-BoldMT", "arialbold"),
+        ("Arial Bold", "arialbold"),
+        ("TimesNewRomanPSMT", "timesnewroman"),
+        ("Times New Roman", "timesnewroman"),
+        ("Times-Roman", "times"),
+        ("TimesNewRomanPS-BoldItalicMT", "timesnewromanbolditalic"),
+        ("ABCDEF+DejaVu Serif Bold", "dejavuserifbold"),
+        ("DejaVuSerif-Bold", "dejavuserifbold"),
+        ("Liberation Sans Regular", "liberationsans"),
+        ("Helvetica-Oblique", "helveticaitalic"),
+    ],
+)
+def test_normalize_font_name(name: str, key: str) -> None:
+    assert normalize_font_name(name) == key
+
+
+# --- removal details ---------------------------------------------------------
+
+
+def test_text_after_the_edit_does_not_move(tmp_path: Path) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    _create_styled_pdf(input_pdf, fontname="helv")
+
+    rect = find_visible_text_rects(input_pdf, 1, "1,000.00")[0]
+    before = _char_origin(input_pdf, "A")
+    edit_pdf(input_pdf, output_pdf, [OverlayEdit(1, rect, "1,500.00", 14)])
+
+    after = _char_origin(output_pdf, "A")
+    assert abs(after[0] - before[0]) < 0.5
+
+
+def test_transparent_background(tmp_path: Path) -> None:
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    _create_sample_pdf(input_pdf)
+
+    edit = OverlayEdit(1, (150, 58, 280, 80), "US$ 1,500.00", 11, bg_color="none")
+    edit_pdf(input_pdf, output_pdf, [edit])
+    with pymupdf.open(str(output_pdf)) as document:
+        assert document[0].get_drawings() == []
+    assert "1,000.00" not in _page_text(output_pdf)
+
+    overlay = OverlayEdit(1, (150, 58, 280, 80), "x", 11, bg_color="none", mode="overlay")
+    with pytest.raises(ValueError, match="Overlay mode needs a background"):
+        edit_pdf(input_pdf, tmp_path / "output2.pdf", [overlay])
+
+
+def test_font_fields_from_mapping() -> None:
+    payload = {"page_number": 1, "rect": [1, 1, 50, 20], "text": "x"}
+    edit = OverlayEdit.from_mapping(payload, defaults={"font": "auto", "bold": True})
+    assert (edit.font, edit.bold, edit.italic, edit.font_file) == ("auto", True, False, None)
+    edit = OverlayEdit.from_mapping({**payload, "font": "Serif", "italic": "true"})
+    assert (edit.font, edit.italic) == ("serif", True)

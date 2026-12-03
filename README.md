@@ -24,13 +24,35 @@ Use `replace` for redaction. Set the mode with `--mode` on the CLI, a `"mode"` f
 
 Text is laid out with MuPDF's HTML engine, which shapes complex scripts, handles right-to-left text, and falls back per character to bundled Noto/Droid fonts that contain the needed glyphs. No extra font installation is needed.
 
-Known limitation: the Armenian ligature `ու` renders correctly but extracts as the wrong character when text is copied from the output. Choosing a custom font file (planned) avoids this.
+Font options (CLI flag / JSON field / UI control):
+
+| Option | Values | What it does |
+| --- | --- | --- |
+| `--font` / `font` | `sans-serif` (default), `serif`, `monospace`, `auto` | Generic family, or `auto` (below) |
+| `--font-file` / `font_file` | path to `.ttf`, `.otf`, `.ttc` | Draw with this font; characters it lacks fall back to `font` |
+| `--bold`, `--italic` / `bold`, `italic` | flags / `true`/`false` | Weight and slant for generic fonts |
+
+**`auto`** reads the text under the rectangle and copies its font size, color, weight and slant, and places the new text on the same baseline and starting point (left alignment). For the typeface it tries, in order:
+
+1. the font embedded in the PDF, if it is a full font that has every character you typed (subset fonts usually are not);
+2. an installed font with the same name, searched in the system font folders plus any folders in the `PDF_ER_FONT_DIRS` environment variable (separated like `PATH`);
+3. the closest generic family (serif, sans-serif or monospace).
+
+In `auto` mode, `--font-size`, `--text-color`, `--bold` and `--italic` are ignored when text is found. The audit log records which font was used in `font_used`.
+
+Fonts added for new text are subset before saving, so only the glyphs used are embedded.
+
+## Backgrounds
+
+`bg_color` accepts a named color, `#RRGGBB`, or `none`. With `none` (replace mode only) no box is drawn: the old text is removed and whatever is behind it (colored backgrounds, lines, neighboring letters) stays visible. Use it with `--font auto` for the cleanest result.
 
 ## Safety Notes
 
 - Use this only for legitimate corrections, annotations, redactions, and draft documents.
 - The original PDF is preserved unchanged.
 - `overlay` mode does not remove anything. Do not use it for redaction.
+- PyMuPDF 2.0 to 2.2 move the words that follow removed text. `requirements.txt` pins `PyMuPDF<2.0`, and the editor refuses to save if it detects text moving.
+- `auto` font matching makes edits look like the original text. Keep the audit log with the edited copy, and consider `--watermark` for anything you share.
 - The CLI refuses to write the output PDF over the input PDF.
 - The audit log records user-supplied `old_text` only if you provide it.
 
@@ -100,7 +122,8 @@ Example `edits.json`:
     "bg_color": "white",
     "text_color": "black",
     "old_text": "US$ 1,000.00",
-    "mode": "replace"
+    "mode": "replace",
+    "font": "auto"
   }
 ]
 ```
