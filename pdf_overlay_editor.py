@@ -20,9 +20,9 @@ from pdf_overlay_core import (
 def _build_parser() -> argparse.ArgumentParser:
     description = (
         "Create a new PDF copy with visual overlay edits.\n"
-        "This tool covers visible content with a colored rectangle and places\n"
-        "replacement text on top. It does not claim to modify the original PDF\n"
-        "document structure or source text objects."
+        "By default the text under each rectangle is removed from the copy and\n"
+        "replacement text is drawn in its place. Any language or script is\n"
+        "supported. The original PDF is never modified."
     )
     parser = argparse.ArgumentParser(
         description=description,
@@ -61,6 +61,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--bg-color",
         default="white",
         help="Background color for the single edit. Named colors and #RRGGBB supported.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("replace", "overlay"),
+        default="replace",
+        help=(
+            "replace (default): remove the text under each rectangle from the copy,\n"
+            "then draw the new text. overlay: only cover it; the old text stays\n"
+            "extractable. Applies to every edit that does not set its own mode."
+        ),
     )
     parser.add_argument(
         "--old-text",
@@ -150,15 +160,19 @@ def _collect_edits(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
                 bg_color=args.bg_color,
                 text_color=args.text_color,
                 old_text=args.old_text,
+                mode=args.mode,
             )
         )
 
     if args.edit:
         for grouped_tokens in args.edit:
-            edits.append(_parse_grouped_edit(grouped_tokens))
+            edit = _parse_grouped_edit(grouped_tokens)
+            edit.mode = args.mode
+            edits.append(edit)
 
     if args.edits_file:
-        edits.extend(load_edits_from_json(args.edits_file))
+        # JSON edits may set their own "mode"; --mode is the default otherwise.
+        edits.extend(load_edits_from_json(args.edits_file, default_mode=args.mode))
 
     if not edits:
         parser.error("Provide at least one edit using single-edit flags, --edit, or --edits-file.")

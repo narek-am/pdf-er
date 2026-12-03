@@ -7,10 +7,11 @@ import json
 import tempfile
 from pathlib import Path
 
-import fitz
+import pymupdf
 import streamlit as st
 
 from pdf_overlay_core import (
+    AUDIT_NOTE,
     find_visible_text_rects,
     get_page_info,
     OverlayEdit,
@@ -23,8 +24,9 @@ from pdf_overlay_core import (
 
 
 PREVIEW_ZOOM = 2.0
-LOCATED_RECT_PADDING_X = 8.0
-LOCATED_RECT_PADDING_Y = 3.0
+# Kept small: in replace mode, text inside the padding is removed too.
+LOCATED_RECT_PADDING_X = 2.0
+LOCATED_RECT_PADDING_Y = 1.0
 
 
 def _session_temp_dir() -> Path:
@@ -94,6 +96,7 @@ def _save_uploaded_pdf(uploaded_file: st.runtime.uploaded_file_manager.UploadedF
         st.session_state.align = "left"
         st.session_state.bg_color = "white"
         st.session_state.text_color = "black"
+        st.session_state.mode = "replace"
         st.session_state.located_rects = []
         st.session_state.selected_match_index = 0
         st.session_state.pending_rect_update = None
@@ -115,14 +118,15 @@ def _edit_as_display_dict(edit: OverlayEdit) -> dict[str, object]:
         "bg_color": edit.bg_color,
         "text_color": edit.text_color,
         "old_text": edit.old_text,
+        "mode": edit.mode,
     }
 
 
 st.set_page_config(page_title="PDF Overlay Editor", layout="wide")
 st.title("PDF Overlay Editor")
 st.caption(
-    "Safe visual PDF correction and annotation. This app creates a new edited copy "
-    "using visible overlays and does not claim to modify original PDF text objects."
+    "PDF correction, annotation and redaction. This app creates a new edited copy; "
+    "in replace mode the old text under each rectangle is removed from the copy."
 )
 
 uploaded_file = st.file_uploader("Upload a PDF", type=["pdf"])
@@ -134,7 +138,7 @@ if uploaded_file is None:
 input_pdf_path = _save_uploaded_pdf(uploaded_file)
 _apply_pending_rect_update()
 
-with fitz.open(str(input_pdf_path)) as document:
+with pymupdf.open(str(input_pdf_path)) as document:
     page_count = document.page_count
 
 st.write(f"Original file: `{uploaded_file.name}`")
@@ -191,6 +195,15 @@ with right_column:
     align = st.selectbox("Alignment", options=["left", "center", "right"], key="align")
     bg_color = st.text_input("Background color", key="bg_color")
     text_color = st.text_input("Text color", key="text_color")
+    mode = st.selectbox(
+        "Mode",
+        options=["replace", "overlay"],
+        key="mode",
+        help=(
+            "replace: remove the old text under the rectangle, then draw the new text. "
+            "overlay: only cover it (the old text can still be copied or extracted)."
+        ),
+    )
 
     st.caption(
         "If you know the old visible text, use the locator first. "
@@ -278,6 +291,7 @@ with right_column:
         bg_color=bg_color,
         text_color=text_color,
         old_text=old_text or None,
+        mode=mode,
     )
 
     add_col, clear_col = st.columns(2)
@@ -375,10 +389,7 @@ last_export = st.session_state.get("last_export")
 if last_export:
     st.subheader("Audit log")
     audit_payload = {
-        "note": (
-            "This audit log describes visual overlay edits only. "
-            "It does not imply structural source-text modification in the original PDF."
-        ),
+        "note": AUDIT_NOTE,
         "entries": last_export["audit_entries"],
     }
     st.json(audit_payload, expanded=False)

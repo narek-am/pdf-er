@@ -1,20 +1,23 @@
 """Core utilities for safe visual PDF overlay edits.
 
-This module applies visible overlays only. It does not modify the original PDF
-text objects in place, and it always expects callers to save a new PDF copy.
+Edits are applied to a new PDF copy, never to the original file. In "replace"
+mode (the default) the text under each rectangle is removed from the copy before
+the new text is drawn; in "overlay" mode it is only covered.
 """
 
 from __future__ import annotations
 
+import html
 import json
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
-import fitz
+import pymupdf
 
 Alignment = Literal["left", "center", "right"]
+EditMode = Literal["replace", "overlay"]
 ColorValue = tuple[float, float, float]
 
 NAMED_COLORS: dict[str, ColorValue] = {
@@ -29,14 +32,20 @@ NAMED_COLORS: dict[str, ColorValue] = {
     "yellow": (1.0, 1.0, 0.0),
 }
 
-ALIGNMENT_MAP: dict[Alignment, int] = {
-    "left": fitz.TEXT_ALIGN_LEFT,
-    "center": fitz.TEXT_ALIGN_CENTER,
-    "right": fitz.TEXT_ALIGN_RIGHT,
-}
+ALIGNMENTS: tuple[Alignment, ...] = ("left", "center", "right")
+EDIT_MODES: tuple[EditMode, ...] = ("replace", "overlay")
 
-DEFAULT_FONT_NAME = "helv"
+# Generic CSS family. MuPDF picks a matching base font and falls back per
+# character to bundled Noto fonts, so Armenian, Arabic, CJK, etc. render.
+DEFAULT_FONT_FAMILY = "sans-serif"
 MIN_FONT_SIZE = 4.0
+LINE_HEIGHT = 1.15
+
+AUDIT_NOTE = (
+    "This audit log describes visual edits to a new PDF copy. In 'replace' mode the "
+    "content under each rectangle was removed from the copy; in 'overlay' mode it was "
+    "only covered and may still be extractable. The original PDF is unchanged."
+)
 
 
 @dataclass(slots=True)
@@ -51,9 +60,12 @@ class OverlayEdit:
     bg_color: str = "white"
     align: Alignment = "left"
     old_text: str | None = None
+    mode: EditMode = "replace"
 
     @classmethod
-    def from_mapping(cls, payload: Mapping[str, Any]) -> "OverlayEdit":
+    def from_mapping(
+        cls, payload: Mapping[str, Any], *, default_mode: EditMode = "replace"
+    ) -> "OverlayEdit":
         """Create an edit from a JSON-style mapping."""
 
         rect_value = payload.get("rect")
@@ -71,6 +83,7 @@ class OverlayEdit:
             old_text=None
             if payload.get("old_text") in (None, "")
             else str(payload.get("old_text")),
+            mode=str(payload.get("mode", default_mode)).lower(),  # type: ignore[arg-type]
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -93,6 +106,7 @@ class AuditEntry:
     text_color: str
     background_color: str
     align: Alignment
+    mode: EditMode
     timestamp: str
 
     def to_dict(self) -> dict[str, Any]:
@@ -167,7 +181,9 @@ def parse_color(color: str) -> ColorValue:
     )
 
 
-def load_edits_from_json(edits_file: str | Path) -> list[OverlayEdit]:
+def load_edits_from_json(
+    edits_file: str | Path, *, default_mode: EditMode = "replace"
+) -> list[OverlayEdit]:
     """Load a list of overlay edits from JSON."""
 
     json_path = Path(edits_file).expanduser().resolve()
@@ -180,7 +196,7 @@ def load_edits_from_json(edits_file: str | Path) -> list[OverlayEdit]:
     if not isinstance(payload, list):
         raise ValueError("Edits JSON must be a list of edit objects.")
 
-    return [OverlayEdit.from_mapping(item) for item in payload]
+    return [OverlayEdit.from_mapping(item, default_mode=default_mode) for item in payload]
 
 
 def _validate_edit_fields(edit: OverlayEdit) -> None:
@@ -188,8 +204,10 @@ def _validate_edit_fields(edit: OverlayEdit) -> None:
         raise ValueError("Page numbers are 1-based and must be greater than zero.")
     if edit.font_size <= 0:
         raise ValueError("Font size must be greater than zero.")
-    if edit.align not in ALIGNMENT_MAP:
+    if edit.align not in ALIGNMENTS:
         raise ValueError("Alignment must be one of: left, center, right.")
+    if edit.mode not in EDIT_MODES:
+        raise ValueError("Mode must be one of: replace, overlay.")
     if not edit.text.strip():
         raise ValueError("Replacement text must not be empty.")
 
@@ -203,12 +221,12 @@ def _validate_edit_fields(edit: OverlayEdit) -> None:
     parse_color(edit.text_color)
 
 
-def _validate_edit_for_page(page: fitz.Page, edit: OverlayEdit) -> fitz.Rect:
+def _validate_edit_for_page(page: pymupdf.Page, edit: OverlayEdit) -> pymupdf.Rect:
     """Validate an edit against a specific PDF page and return a normalized rect."""
 
     _validate_edit_fields(edit)
 
-    rect = fitz.Rect(*edit.rect)
+    rect = pymupdf.Rect(*edit.rect)
     page_rect = page.rect
     if (
         rect.x0 < page_rect.x0
@@ -227,7 +245,7 @@ def validate_edit_for_document(pdf_path: str | Path, edit: OverlayEdit) -> None:
     """Validate one edit against a document without changing it."""
 
     pdf_file = validate_pdf_path(pdf_path, must_exist=True)
-    with fitz.open(str(pdf_file)) as document:
+    with pymupdf.open(str(pdf_file)) as document:
         if edit.page_number > document.page_count:
             raise ValueError(
                 f"Page {edit.page_number} is out of range for a document with "
@@ -241,7 +259,7 @@ def get_page_info(pdf_path: str | Path, page_number: int) -> PageInfo:
     """Return the PDF page size in points for a 1-based page number."""
 
     pdf_file = validate_pdf_path(pdf_path, must_exist=True)
-    with fitz.open(str(pdf_file)) as document:
+    with pymupdf.open(str(pdf_file)) as document:
         if page_number < 1 or page_number > document.page_count:
             raise ValueError(
                 f"Page {page_number} is out of range for a document with "
@@ -268,7 +286,7 @@ def find_visible_text_rects(
         raise ValueError("Visible text search requires a non-empty text value.")
 
     pdf_file = validate_pdf_path(pdf_path, must_exist=True)
-    with fitz.open(str(pdf_file)) as document:
+    with pymupdf.open(str(pdf_file)) as document:
         if page_number < 1 or page_number > document.page_count:
             raise ValueError(
                 f"Page {page_number} is out of range for a document with "
@@ -277,13 +295,7 @@ def find_visible_text_rects(
         page = document.load_page(page_number - 1)
         matches = page.search_for(text)
 
-    rects = [
-        (match.x0, match.y0, match.x1, match.y1)
-        for match in matches[:max_results] if max_results is not None
-    ]
-    if max_results is None:
-        rects = [(match.x0, match.y0, match.x1, match.y1) for match in matches]
-    return rects
+    return [(match.x0, match.y0, match.x1, match.y1) for match in matches[:max_results]]
 
 
 def render_pdf_page(
@@ -298,82 +310,136 @@ def render_pdf_page(
     image_path = Path(output_image_path).expanduser().resolve()
     image_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with fitz.open(str(pdf_file)) as document:
+    with pymupdf.open(str(pdf_file)) as document:
         if page_number < 1 or page_number > document.page_count:
             raise ValueError(
                 f"Page {page_number} is out of range for a document with "
                 f"{document.page_count} pages."
             )
         page = document.load_page(page_number - 1)
-        matrix = fitz.Matrix(zoom, zoom)
+        matrix = pymupdf.Matrix(zoom, zoom)
         pixmap = page.get_pixmap(matrix=matrix, alpha=False)
         pixmap.save(str(image_path))
 
     return image_path
 
 
+def _css_color(color: str) -> str:
+    red, green, blue = parse_color(color)
+    return "#{:02x}{:02x}{:02x}".format(
+        round(red * 255), round(green * 255), round(blue * 255)
+    )
+
+
+def _text_to_html(text: str) -> str:
+    """Escape user text and keep explicit line breaks."""
+
+    return "<br>".join(html.escape(line) for line in text.split("\n"))
+
+
+def _insert_text(
+    page: pymupdf.Page,
+    rect: pymupdf.Rect,
+    text: str,
+    *,
+    font_size: float,
+    align: Alignment,
+    text_color: str,
+    min_font_size: float = MIN_FONT_SIZE,
+) -> None:
+    """Draw Unicode text into a rectangle, shrinking it if needed to fit.
+
+    Uses MuPDF's HTML layout, which shapes complex scripts (Arabic, Indic, ...),
+    handles bidirectional text, wraps lines, and falls back per character to
+    fonts that contain the needed glyphs.
+    """
+
+    css = (
+        "* {"
+        f" font-family: {DEFAULT_FONT_FAMILY};"
+        f" font-size: {font_size}px;"
+        f" line-height: {LINE_HEIGHT};"
+        f" color: {_css_color(text_color)};"
+        f" text-align: {align};"
+        " margin: 0; padding: 0;"
+        " }"
+    )
+    spare_height, _scale = page.insert_htmlbox(
+        rect,
+        _text_to_html(text),
+        css=css,
+        scale_low=min(1.0, min_font_size / font_size),
+        overlay=True,
+    )
+    if spare_height < 0:
+        raise ValueError(
+            "Replacement text does not fit inside the selected area, even after "
+            "automatic font reduction. Use a larger rectangle or shorter replacement text."
+        )
+
+
+def remove_content_in_rect(page: pymupdf.Page, rect: pymupdf.Rect, fill_color: str) -> None:
+    """Permanently remove text under ``rect`` and fill the area.
+
+    Images and vector graphics are left untouched, so backgrounds, lines and
+    logos that merely overlap the area survive. Only text is deleted.
+    """
+
+    page.add_redact_annot(rect, fill=parse_color(fill_color))
+    page.apply_redactions(
+        images=pymupdf.PDF_REDACT_IMAGE_NONE,
+        graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+    )
+
+
 def apply_overlay_edit(
-    page: fitz.Page,
-    rect: fitz.Rect,
+    page: pymupdf.Page,
+    rect: pymupdf.Rect,
     text: str,
     font_size: float,
     align: Alignment,
     bg_color: str,
     text_color: str,
+    mode: EditMode = "replace",
 ) -> None:
-    """Cover the target area and place replacement text on top."""
+    """Remove or cover the target area and place replacement text on top."""
 
     fill_color = parse_color(bg_color)
-    glyph_color = parse_color(text_color)
-    font = fitz.Font(DEFAULT_FONT_NAME)
-    fitted_font_size = font_size
+    parse_color(text_color)
 
-    # Auto-shrink single-line text so typical replacements still work when a
-    # located rectangle is a little tighter than the replacement content.
-    while fitted_font_size > MIN_FONT_SIZE:
-        text_width = font.text_length(text, fontsize=fitted_font_size)
-        estimated_line_height = fitted_font_size * 1.35
-        if text_width <= rect.width and estimated_line_height <= rect.height:
-            break
-        fitted_font_size = round(fitted_font_size - 0.5, 2)
+    if mode == "replace":
+        remove_content_in_rect(page, rect, bg_color)
 
-    # Draw a solid background to visually cover existing content in the target area.
+    # Draw a solid background so the area looks clean even over images or graphics.
     page.draw_rect(rect, color=fill_color, fill=fill_color, width=0, overlay=True)
 
-    remaining = page.insert_textbox(
+    _insert_text(
+        page,
         rect,
         text,
-        fontsize=fitted_font_size,
-        color=glyph_color,
-        align=ALIGNMENT_MAP[align],
-        fontname=DEFAULT_FONT_NAME,
-        overlay=True,
+        font_size=font_size,
+        align=align,
+        text_color=text_color,
     )
-    if remaining < 0:
-        raise ValueError(
-            "Replacement text still does not fit inside the selected area, even after "
-            "automatic font reduction. Use a larger rectangle or shorter replacement text."
-        )
 
 
-def _apply_watermark(page: fitz.Page, watermark_text: str) -> None:
+def _apply_watermark(page: pymupdf.Page, watermark_text: str) -> None:
     """Add a subtle footer to indicate the document is an edited copy."""
 
     footer_height = 24
-    footer_rect = fitz.Rect(
+    footer_rect = pymupdf.Rect(
         page.rect.x0 + 24,
         page.rect.y1 - footer_height - 12,
         page.rect.x1 - 24,
         page.rect.y1 - 12,
     )
-    page.insert_textbox(
+    _insert_text(
+        page,
         footer_rect,
         watermark_text,
-        fontsize=10,
-        color=(0.4, 0.4, 0.4),
-        align=fitz.TEXT_ALIGN_RIGHT,
-        fontname="helv",
-        overlay=True,
+        font_size=10,
+        align="right",
+        text_color="#666666",
     )
 
 
@@ -396,6 +462,7 @@ def _build_audit_entries(
             text_color=edit.text_color,
             background_color=edit.bg_color,
             align=edit.align,
+            mode=edit.mode,
             timestamp=entry_time,
         )
         for edit in edits
@@ -403,7 +470,7 @@ def _build_audit_entries(
 
 
 def _apply_edits_to_document(
-    document: fitz.Document,
+    document: pymupdf.Document,
     edits: Sequence[OverlayEdit],
     watermark_text: str | None = None,
 ) -> set[int]:
@@ -426,6 +493,7 @@ def _apply_edits_to_document(
             align=edit.align,
             bg_color=edit.bg_color,
             text_color=edit.text_color,
+            mode=edit.mode,
         )
         edited_pages.add(edit.page_number)
 
@@ -451,7 +519,7 @@ def edit_pdf(
     input_pdf = validate_pdf_path(input_path, must_exist=True)
     output_pdf = validate_output_path(input_pdf, output_path)
 
-    with fitz.open(str(input_pdf)) as document:
+    with pymupdf.open(str(input_pdf)) as document:
         _apply_edits_to_document(document, edits, watermark_text=watermark_text)
         document.save(str(output_pdf), garbage=4, deflate=True)
 
@@ -479,10 +547,7 @@ def save_audit_log(
         ]
 
     payload = {
-        "note": (
-            "This audit log describes visual overlay edits only. "
-            "It does not imply structural source-text modification in the original PDF."
-        ),
+        "note": AUDIT_NOTE,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "original_file_name": input_pdf.name,
         "output_file_name": output_pdf.name,
@@ -511,7 +576,7 @@ def render_preview_with_edits(
     preview_root = Path(preview_dir).expanduser().resolve()
     preview_root.mkdir(parents=True, exist_ok=True)
 
-    with fitz.open(str(input_pdf)) as original_document:
+    with pymupdf.open(str(input_pdf)) as original_document:
         preview_pages = sorted({edit.page_number for edit in edits})
         for page_number in preview_pages:
             if page_number < 1 or page_number > original_document.page_count:
@@ -522,7 +587,7 @@ def render_preview_with_edits(
 
         edited_bytes = original_document.tobytes(garbage=4, deflate=True)
 
-    with fitz.open("pdf", edited_bytes) as edited_document:
+    with pymupdf.open("pdf", edited_bytes) as edited_document:
         _apply_edits_to_document(edited_document, edits, watermark_text=watermark_text)
 
         previews: list[PagePreviewSet] = []
@@ -533,7 +598,7 @@ def render_preview_with_edits(
             render_pdf_page(input_pdf, page_number, original_preview, zoom=zoom)
 
             page = edited_document.load_page(page_number - 1)
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
             pixmap.save(str(edited_preview))
 
             previews.append(
