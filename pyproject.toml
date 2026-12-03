@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8.0.0"]
+test = ["pytest>=8.0.0", "fonttools>=4.40"]
 
 [project.scripts]
 pdf-er = "pdf_er.cli:run"

@@ -1017,15 +1017,89 @@ def _insert_text(
             if page.rect.contains(shifted):
                 rect = to_page_space(page, shifted)
 
+    fonts_before = {font[0] for font in page.get_fonts()}
     spare_height, scale = _insert_htmlbox_upright(
         page, rect, content, css=css, archive=archive, scale_low=scale_low
     )
+    for font in page.get_fonts():
+        if font[0] not in fonts_before:
+            _prefer_text_code_points(page.parent, font[0], text)
     if spare_height < 0:
         raise ValueError(
             "Replacement text does not fit inside the selected area, even after "
             "automatic font reduction. Use a larger rectangle or shorter replacement text."
         )
     return float(scale)
+
+
+_BFCHAR_LINE = re.compile(r"<([0-9a-fA-F]{4})>\s*<([0-9a-fA-F]{4,8})>")
+
+
+def _utf16_hex(code_point: int) -> str:
+    return "".join(f"{unit:04x}" for unit in _utf16_units(code_point))
+
+
+def _utf16_units(code_point: int) -> list[int]:
+    if code_point < 0x10000:
+        return [code_point]
+    code_point -= 0x10000
+    return [0xD800 + (code_point >> 10), 0xDC00 + (code_point & 0x3FF)]
+
+
+def _prefer_text_code_points(document: pymupdf.Document, font_xref: int, text: str) -> None:
+    """Make copied/extracted text match what was typed.
+
+    Many fonts draw several characters with one glyph (Times New Roman uses
+    the same glyph for "-" and soft hyphen, and for space and no-break space).
+    MuPDF's ToUnicode map then picks one of them, so "Anna-Maria" could
+    extract as "Anna\u00adMaria". Point each glyph used by ``text`` back to
+    the character that was actually typed.
+    """
+
+    try:
+        to_unicode = document.xref_get_key(font_xref, "ToUnicode")
+        if to_unicode[0] != "xref":
+            return
+        unicode_xref = int(to_unicode[1].split()[0])
+        _name, _ext, _type, buffer = document.extract_font(font_xref)
+        if not buffer:
+            return
+        font = pymupdf.Font(fontbuffer=buffer)
+    except Exception:  # noqa: BLE001 - leave fonts we cannot inspect alone
+        return
+
+    preferred: dict[int, int] = {}
+    for char in set(text):
+        glyph = font.has_glyph(ord(char))
+        if glyph:
+            preferred[glyph] = ord(char)
+    if not preferred:
+        return
+
+    changed = False
+
+    def fix(match: re.Match[str]) -> str:
+        nonlocal changed
+        glyph = int(match.group(1), 16)
+        wanted = preferred.get(glyph)
+        if wanted is None:
+            return match.group(0)
+        replacement = f"<{match.group(1)}> <{_utf16_hex(wanted)}>"
+        if replacement.lower() != match.group(0).lower():
+            changed = True
+            return replacement
+        return match.group(0)
+
+    stream = document.xref_stream(unicode_xref).decode("latin-1")
+    # Only rewrite single-glyph entries (bfchar); bfrange lines look similar.
+    updated = re.sub(
+        r"beginbfchar(.*?)endbfchar",
+        lambda block: "beginbfchar" + _BFCHAR_LINE.sub(fix, block.group(1)) + "endbfchar",
+        stream,
+        flags=re.DOTALL,
+    )
+    if changed:
+        document.update_stream(unicode_xref, updated.encode("latin-1"))
 
 
 def _insert_htmlbox_upright(

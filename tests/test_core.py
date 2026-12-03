@@ -575,3 +575,30 @@ def test_edit_rect_is_checked_against_visible_page_size(tmp_path: Path) -> None:
 )
 def test_builtin_font_for(name: str, code: str | None) -> None:
     assert builtin_font_for(name) == code
+
+
+def test_shared_glyphs_extract_as_typed(tmp_path: Path) -> None:
+    """Fonts like Windows' Times New Roman draw "-" and soft hyphen (and space
+    and no-break space) with one glyph; extraction must return what was typed."""
+
+    from io import BytesIO
+
+    from fontTools.ttLib import TTFont
+
+    font = TTFont(BytesIO(pymupdf.Font(ordering=0).buffer))
+    for table in font["cmap"].tables:
+        if table.isUnicode():
+            table.cmap[0x00AD] = table.cmap[0x002D]
+            table.cmap[0x00A0] = table.cmap[0x0020]
+    font_path = tmp_path / "shared.ttf"
+    font.save(str(font_path))
+
+    input_pdf = tmp_path / "input.pdf"
+    output_pdf = tmp_path / "output.pdf"
+    _create_sample_pdf(input_pdf)
+    edit = OverlayEdit(
+        1, (72, 200, 500, 230), "Anna-Maria Petrosyan", 12, font_file=str(font_path)
+    )
+    edit_pdf(input_pdf, output_pdf, [edit])
+
+    assert "Anna-Maria Petrosyan" in _page_text(output_pdf)
