@@ -21,7 +21,7 @@ from typing import Any, Literal, Mapping, Sequence
 import pymupdf
 
 Alignment = Literal["left", "center", "right"]
-EditMode = Literal["replace", "overlay"]
+EditMode = Literal["replace", "overlay", "add"]
 ColorValue = tuple[float, float, float]
 
 NAMED_COLORS: dict[str, ColorValue] = {
@@ -37,7 +37,7 @@ NAMED_COLORS: dict[str, ColorValue] = {
 }
 
 ALIGNMENTS: tuple[Alignment, ...] = ("left", "center", "right")
-EDIT_MODES: tuple[EditMode, ...] = ("replace", "overlay")
+EDIT_MODES: tuple[EditMode, ...] = ("replace", "overlay", "add")
 
 # Generic CSS families. MuPDF picks a matching base font and falls back per
 # character to bundled Noto fonts, so Armenian, Arabic, CJK, etc. render.
@@ -54,9 +54,10 @@ LINE_HEIGHT = 1.15
 HTML_BOX_INSET = 1.0
 
 AUDIT_NOTE = (
-    "This audit log describes visual edits to a new PDF copy. In 'replace' mode the "
-    "content under each rectangle was removed from the copy; in 'overlay' mode it was "
-    "only covered and may still be extractable. The original PDF is unchanged."
+    "This audit log describes edits to a new PDF copy. In 'replace' mode the text "
+    "under each rectangle was removed from the copy; in 'overlay' mode it was only "
+    "covered and may still be extractable; in 'add' mode nothing was removed. "
+    "The original PDF is unchanged."
 )
 
 
@@ -108,7 +109,13 @@ class OverlayEdit:
             text=str(payload["text"]),
             font_size=float(payload.get("font_size", 12)),
             text_color=str(payload.get("text_color", "black")),
-            bg_color=str(payload.get("bg_color", "white")),
+            # Added text goes on top of the page as is, unless a box is asked for.
+            bg_color=str(
+                payload.get(
+                    "bg_color",
+                    "none" if str(payload.get("mode", "")).lower() == "add" else "white",
+                )
+            ),
             align=str(payload.get("align", "left")).lower(),  # type: ignore[arg-type]
             old_text=None
             if payload.get("old_text") in (None, "")
@@ -532,6 +539,35 @@ def _style_record(style: TextStyle | None) -> dict[str, Any] | None:
     }
 
 
+def search_document(
+    document: pymupdf.Document,
+    text: str,
+    *,
+    pages: Sequence[int] | None = None,
+    max_results: int | None = None,
+) -> list[dict[str, Any]]:
+    """Like :func:`search_text`, on an open document."""
+
+    if not text.strip():
+        raise ValueError("Search text must not be empty.")
+    results: list[dict[str, Any]] = []
+    page_numbers = list(pages) if pages else range(1, document.page_count + 1)
+    for page_number in page_numbers:
+        _check_page_number(document, page_number)
+        page = document.load_page(page_number - 1)
+        for match in page.search_for(text):
+            results.append(
+                {
+                    "page": page_number,
+                    "rect": _rect_list(to_visible_space(page, match)),
+                    "style": _style_record(get_text_style(page, match)),
+                }
+            )
+            if max_results is not None and len(results) >= max_results:
+                return results
+    return results
+
+
 def search_text(
     pdf_path: str | Path,
     text: str,
@@ -544,27 +580,9 @@ def search_text(
     Rectangles are in visible coordinates and can be passed straight to an edit.
     """
 
-    if not text.strip():
-        raise ValueError("Search text must not be empty.")
-
     pdf_file = validate_pdf_path(pdf_path, must_exist=True)
-    results: list[dict[str, Any]] = []
     with pymupdf.open(str(pdf_file)) as document:
-        page_numbers = list(pages) if pages else range(1, document.page_count + 1)
-        for page_number in page_numbers:
-            _check_page_number(document, page_number)
-            page = document.load_page(page_number - 1)
-            for match in page.search_for(text):
-                results.append(
-                    {
-                        "page": page_number,
-                        "rect": _rect_list(to_visible_space(page, match)),
-                        "style": _style_record(get_text_style(page, match)),
-                    }
-                )
-                if max_results is not None and len(results) >= max_results:
-                    return results
-    return results
+        return search_document(document, text, pages=pages, max_results=max_results)
 
 
 def text_style_at(
@@ -1203,7 +1221,7 @@ def apply_overlay_edit(
     rect: pymupdf.Rect,
     edit: OverlayEdit,
 ) -> ResolvedStyle:
-    """Remove or cover the target area and place replacement text on top."""
+    """Remove (replace), cover (overlay) or keep (add) the area, then draw the text."""
 
     fill_color = parse_fill_color(edit.bg_color)
     style = resolve_style(page, rect, edit)

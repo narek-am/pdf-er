@@ -27,6 +27,7 @@ pdf-er --help
 | `pdf-er style FILE --page N --rect X0 Y0 X1 Y1` | Style of the text under a rectangle |
 | `pdf-er render FILE --page N [--out PNG] [--highlight X0 Y0 X1 Y1]...` | PNG of a page, with optional red outlines |
 | `pdf-er edit IN OUT ...` | Write an edited copy (see below) |
+| `pdf-er apply IN OUT --spec FILE` | Run many operations (text, images, page changes) from one JSON spec |
 
 Run `pdf-er COMMAND --help` for every option.
 
@@ -46,6 +47,9 @@ pdf-er edit in.pdf out.pdf --page 1 --rect 72 700 300 720 --text "Approved" --fo
 pdf-er edit in.pdf out.pdf --edits-file edits.json
 echo '[{"page_number": 1, "rect": [72, 60, 200, 80], "text": "Hi"}]' | pdf-er edit in.pdf out.pdf --edits-file -
 
+# Add text on top without removing anything.
+pdf-er edit in.pdf out.pdf --mode add --page 1 --rect 72 700 300 720 --text "Approved"
+
 # Check first: report what would happen and render previews, but write no PDF.
 pdf-er edit in.pdf out.pdf --replace "Ann" "Anna" --dry-run --preview-dir previews/
 ```
@@ -55,6 +59,27 @@ Edit objects (JSON) take `page_number`, `rect` `[x0, y0, x1, y1]` and `text`, pl
 Other `edit` options: `--watermark [TEXT]` adds a footer to edited pages, `--force` overwrites an existing output (never the input), and `--no-audit` skips the audit file.
 
 `--replace` fails with exit code 3 if the text is not found, and with exit code 2 if it occurs more than once and `--all` is not given. When the new text is longer, it runs into the free space to its right; it is shrunk only when it would otherwise overlap the next word (the output reports `text_scale`).
+
+### Batch specs
+
+`pdf-er apply IN OUT --spec spec.json` (or `--spec -` for stdin, or inline JSON) runs a list of operations on one copy and writes one PDF and one audit log. Nothing is written unless every operation succeeds, and errors name the failing operation.
+
+```json
+{
+  "operations": [
+    {"op": "replace", "find": "1,000.00", "text": "1,500.00"},
+    {"op": "add_text", "page": 1, "rect": [72, 700, 300, 720], "text": "Approved"},
+    {"op": "image", "page": 1, "rect": [400, 690, 520, 740], "file": "signature.png"},
+    {"op": "delete_pages", "pages": [4]},
+    {"op": "reorder_pages", "order": [2, 1, 3]},
+    {"op": "rotate_pages", "pages": [3], "angle": 90},
+    {"op": "insert_blank_page", "after": 3}
+  ],
+  "watermark": "Edited copy"
+}
+```
+
+Operations: `replace`, `text`, `add_text`, `image` (PNG with transparency, JPEG and more; drawn upright on rotated pages), `delete_pages`, `reorder_pages`, `rotate_pages`, `insert_blank_page`. Page numbers refer to the document at each step. `--dry-run`, `--preview-dir`, `--force`, `--watermark` and `--no-audit` work as for `edit`. [AGENTS.md](AGENTS.md) lists every field.
 
 ### Output and exit codes
 
@@ -77,6 +102,7 @@ PDF points (1/72 inch), origin at the **top-left corner of the page as displayed
 | --- | --- | --- |
 | `replace` (default) | Text is permanently removed from the copy; images and vector graphics are kept | No |
 | `overlay` | Text is only covered by a filled box | **Yes**: it can still be copied, searched, or extracted |
+| `add` | Nothing is removed; the new text is drawn on top (no box unless `bg_color` is set) | Yes (nothing is removed) |
 
 Use `replace` for redaction.
 
@@ -101,11 +127,11 @@ The output and audit log record which font was used in `font_used`. Fonts added 
 
 ## Backgrounds
 
-`bg_color` accepts a named color, `#RRGGBB`, or `none`. With `none` (replace mode only) no box is drawn: the old text is removed and whatever is behind it stays visible. This is the default for `--replace`.
+`bg_color` accepts a named color, `#RRGGBB`, or `none`. With `none` (replace and add modes) no box is drawn: the old text is removed and whatever is behind it stays visible. This is the default for `--replace`.
 
 ## Python API
 
-Everything the CLI does is available from `pdf_er.core`: `describe_document`, `extract_page_text`, `search_text`, `text_style_at`, `render_pdf_page`, `edit_pdf`, `dry_run_edits` and `OverlayEdit`.
+Everything the CLI does is available from `pdf_er.core`: `describe_document`, `extract_page_text`, `search_text`, `text_style_at`, `render_pdf_page`, `edit_pdf`, `dry_run_edits` and `OverlayEdit`. Batch specs are in `pdf_er.batch`: `load_spec`, `run_spec` (in memory) and `apply_spec` (writes the PDF and audit log).
 
 ## Safety notes
 

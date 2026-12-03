@@ -23,6 +23,7 @@ from typing import Any, NoReturn, Sequence
 import pymupdf
 
 from pdf_er import __version__
+from pdf_er.batch import OPERATIONS, SpecNotFound, apply_spec, load_spec, run_spec
 from pdf_er.core import (
     AUDIT_NOTE,
     EDIT_MODES,
@@ -113,7 +114,7 @@ def _add_style_options(parser: argparse.ArgumentParser) -> None:
         "--bg-color",
         help=(
             "Fill behind the new text: name, #RRGGBB or 'none'. "
-            "Default: none for --replace, white otherwise."
+            "Default: none for --replace and --mode add, white otherwise."
         ),
     )
     group.add_argument(
@@ -121,7 +122,8 @@ def _add_style_options(parser: argparse.ArgumentParser) -> None:
         choices=EDIT_MODES,
         help=(
             "replace (default): delete the old text under the rectangle. "
-            "overlay: only cover it (old text stays extractable)."
+            "overlay: only cover it (old text stays extractable). "
+            "add: remove nothing, just draw the new text (no box by default)."
         ),
     )
 
@@ -135,9 +137,12 @@ def _style_defaults(args: argparse.Namespace, *, for_replace: bool) -> dict[str,
         "italic": args.italic,
         "align": args.align or "left",
         "text_color": args.text_color or "black",
-        "bg_color": args.bg_color or ("none" if for_replace else "white"),
         "mode": args.mode or "replace",
     }
+    # Left out unless given, so each edit's mode picks its own default
+    # (white box for replace/overlay, none for add).
+    if args.bg_color or for_replace:
+        defaults["bg_color"] = args.bg_color or "none"
     return defaults
 
 
@@ -304,6 +309,71 @@ def cmd_edit(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _read_spec(args: argparse.Namespace) -> dict[str, Any]:
+    if args.spec == "-":
+        spec = load_spec(json.load(sys.stdin))
+        base_dir = Path.cwd()
+    else:
+        spec = load_spec(args.spec)
+        is_inline = args.spec.lstrip().startswith(("{", "["))
+        base_dir = Path.cwd() if is_inline else Path(args.spec).expanduser().resolve().parent
+    if args.watermark:
+        spec["watermark"] = args.watermark
+    spec["_base_dir"] = base_dir
+    return spec
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    spec = _read_spec(args)
+    base_dir = spec.pop("_base_dir")
+    try:
+        if args.dry_run:
+            result = run_spec(args.input, spec, base_dir=base_dir)
+            previews = _render_from_bytes(result.pdf_bytes, result.edited_pages, args.preview_dir)
+            _emit(
+                {
+                    "dry_run": True,
+                    "input": str(Path(args.input).resolve()),
+                    "page_count": result.page_count,
+                    "edited_pages": result.edited_pages,
+                    "operations": result.operations,
+                    "previews": previews,
+                }
+            )
+            return EXIT_OK
+        report = apply_spec(
+            args.input, args.output, spec, overwrite=args.force,
+            write_audit=not args.no_audit, base_dir=base_dir,
+        )
+    except SpecNotFound as exc:
+        raise CliError(str(exc), code=EXIT_NOT_FOUND, kind="not_found") from exc
+    if args.preview_dir:
+        report["previews"] = _render_from_bytes(
+            Path(report["output"]).read_bytes(), report["edited_pages"], args.preview_dir
+        )
+    _emit({"dry_run": False, "input": str(Path(args.input).resolve()), **report,
+           "note": AUDIT_NOTE})
+    return EXIT_OK
+
+
+def _render_from_bytes(
+    pdf_bytes: bytes, pages: Sequence[int], preview_dir: str | None
+) -> list[dict[str, Any]]:
+    if not preview_dir:
+        return []
+    root = Path(preview_dir).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    previews = []
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:
+        for number in pages:
+            image = root / f"page_{number}_edited.png"
+            document.load_page(number - 1).get_pixmap(
+                matrix=pymupdf.Matrix(2, 2), alpha=False
+            ).save(str(image))
+            previews.append({"page": number, "edited": str(image)})
+    return previews
+
+
 def _audit_record(entry: AuditEntry) -> dict[str, Any]:
     record = entry.to_dict()
     record["coordinates"] = list(record["coordinates"])
@@ -330,6 +400,7 @@ examples:
   pdf-er edit invoice.pdf out.pdf --page 1 --rect 72 60 200 80 --text "Approved" --bold
   echo '[{"page_number":1,"rect":[72,60,200,80],"text":"Hi"}]' | \\
       pdf-er edit in.pdf out.pdf --edits-file -
+  pdf-er apply in.pdf out.pdf --spec spec.json
   pdf-er render out.pdf --page 1 --out page1.png
 
 Output is JSON. Exit codes: 0 ok, 1 unexpected error, 2 invalid input, 3 not found.
@@ -426,6 +497,32 @@ def build_parser() -> argparse.ArgumentParser:
     output.add_argument("--preview-dir", help="Also write PNG previews of edited pages here.")
     output.add_argument("--no-audit", action="store_true", help="Skip the .audit.json file.")
     edit.set_defaults(func=cmd_edit)
+
+    apply = sub(
+        "apply",
+        "Run many operations from one JSON spec and write one edited copy and one audit\n"
+        "log. Nothing is written unless every operation succeeds.\n\n"
+        'Spec: {"operations": [...], "defaults": {...}, "watermark": "..."} or a bare list.\n'
+        f"Operations (\"op\"): {', '.join(OPERATIONS)}.\n"
+        "Operations run in order; page numbers refer to the document at that step.\n"
+        "See AGENTS.md for every field.",
+    )
+    apply.add_argument("input", help="Original PDF.")
+    apply.add_argument("output", help="Path for the edited copy (must differ from the input).")
+    apply.add_argument(
+        "--spec", required=True, metavar="PATH|-|JSON",
+        help="Spec file, - for stdin, or inline JSON. Relative image paths resolve from the "
+        "spec file's folder (current folder for stdin and inline JSON).",
+    )
+    apply.add_argument(
+        "--watermark", nargs="?", const="Edited copy",
+        help="Footer on edited pages (overrides the spec's watermark).",
+    )
+    apply.add_argument("--force", action="store_true", help="Overwrite an existing output file.")
+    apply.add_argument("--dry-run", action="store_true", help="Run every operation; write no PDF.")
+    apply.add_argument("--preview-dir", help="Write PNG previews of edited pages here.")
+    apply.add_argument("--no-audit", action="store_true", help="Skip the .audit.json file.")
+    apply.set_defaults(func=cmd_apply)
 
     return parser
 
