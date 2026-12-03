@@ -7,18 +7,19 @@ from pathlib import Path
 import pymupdf
 import pytest
 
-import pdf_overlay_core
-from pdf_overlay_core import (
+import pdf_er.core as pdf_overlay_core
+from pdf_er.core import (
     OverlayEdit,
-    to_page_space,
-    to_visible_space,
+    builtin_font_for,
+    edit_pdf,
     find_installed_font,
+    find_visible_text_rects,
     get_text_style,
     normalize_font_name,
-    edit_pdf,
-    find_visible_text_rects,
     render_preview_with_edits,
     save_audit_log,
+    to_page_space,
+    to_visible_space,
 )
 
 
@@ -559,3 +560,18 @@ def test_edit_rect_is_checked_against_visible_page_size(tmp_path: Path) -> None:
     edit_pdf(input_pdf, tmp_path / "ok.pdf", [OverlayEdit(1, (500, 100, 590, 130), "ok", 12)])
     with pytest.raises(ValueError, match="outside page"):
         edit_pdf(input_pdf, tmp_path / "bad.pdf", [OverlayEdit(1, (500, 100, 610, 130), "x", 12)])
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("Times-Roman", "tiro"),
+        ("TimesNewRomanPS-BoldMT", "tibo"),
+        ("Helvetica-Oblique", "heit"),
+        ("Arial-BoldItalicMT", "hebi"),
+        ("CourierNewPSMT", "cour"),
+        ("Calibri", None),
+    ],
+)
+def test_builtin_font_for(name: str, code: str | None) -> None:
+    assert builtin_font_for(name) == code
